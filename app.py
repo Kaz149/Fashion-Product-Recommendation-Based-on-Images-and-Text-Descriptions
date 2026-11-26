@@ -1,3 +1,5 @@
+import json
+import pickle
 import sys
 import tempfile
 from pathlib import Path
@@ -8,7 +10,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import _bootstrap_env
 import streamlit as st
 
-st.set_page_config(page_title='FashionFinder', page_icon='👗', layout='wide', initial_sidebar_state='expanded')
+
 
 import pandas as pd
 from PIL import Image
@@ -28,7 +30,6 @@ from src.ui_utils import (
     render_recent_searches,
     render_results,
     render_shelf,
-    show_product_detail,
     stale_banner,
     status_strip,
 )
@@ -60,8 +61,15 @@ BENCHMARK_COLUMNS = (
     ('CLIP Image', 'image', 'clip'),
     ('ResNet50', 'image', 'resnet'),
     ('EfficientNet-B0', 'image', 'effnet'),
-    ('SBERT', 'text', 'sbert'),
-    ('CLIP Hybrid', 'hybrid', 'clip'),
+    ('TF-IDF', 'text', 'tfidf'),
+    ('Sentence-BERT', 'text', 'sbert'),
+    ('Hybrid (TF-IDF+CLIP)', 'hybrid', 'clip'),
+)
+BENCHMARK_REPORTS = (
+    ('Mô tả đầy đủ', 'metrics.csv'),
+    ('Câu ngắn (EN)', 'metrics_short.csv'),
+    ('Câu ngắn (VI)', 'metrics_short_vi.csv'),
+    ('Test split', 'metrics_test.csv'),
 )
 
 
@@ -77,6 +85,38 @@ def get_retriever() -> Retriever | None:
 @st.cache_resource(show_spinner=False)
 def get_catalog(_retriever: Retriever) -> Catalog:
     return Catalog(_retriever)
+
+
+@st.cache_data(show_spinner=False)
+def load_best_alpha() -> dict:
+    """Tuned fusion weight produced by scripts/07_tune_alpha.py on the val split."""
+    path = PATHS.REPORTS_DIR / 'best_alpha.json'
+    if not path.exists():
+        return {}
+    try:
+        with open(path, 'r', encoding='utf-8') as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+@st.cache_data(show_spinner=False)
+def load_ground_truth_info() -> dict:
+    path = PATHS.DATA_PROCESSED_GROUND_TRUTH
+    if not path.exists():
+        return {}
+    try:
+        with open(path, 'rb') as fh:
+            gt = pickle.load(fh)
+    except Exception:
+        return {}
+    return {
+        'num_queries': gt.get('num_queries'),
+        'num_products_total': gt.get('num_products_total'),
+        'strategy': gt.get('strategy'),
+        'split_summary': gt.get('split_summary') or {},
+        'avg_relevant_per_query': gt.get('avg_relevant_per_query'),
+    }
 
 
 def get_store(session_id: str) -> UserStore:
@@ -152,6 +192,7 @@ def render_query_notes(retriever: Retriever | None, query: str) -> None:
             st.caption(f'🎨 Màu gần giống **{color}**: {", ".join(family[:6])} cũng được tính (điểm thấp hơn màu chính xác).')
     except Exception:
         pass
+    st.caption('📊 **Độ khớp** là điểm tương quan so với kết quả tốt nhất của cùng truy vấn, đã hiệu chỉnh theo từng mô hình — cosine thô rất thấp vẫn có thể là kết quả đúng nhất.')
 
 
 inject_css()
@@ -255,10 +296,16 @@ with st.sidebar:
                         if st.button('Dùng ảnh này', key=f'sample_pick_{index}', width='stretch'):
                             st.session_state['sample_image'] = path
                             _use_sample_image()
+    tuned = load_best_alpha()
+    recommended = tuned.get('recommended') or {}
+    recommended_config = str(recommended.get('config', ''))
+    tuned_alpha = float(recommended.get('alpha', RETRIEVAL.FUSION_ALPHA_DEFAULT))
     with st.expander('Tuỳ chọn mô hình'):
-        st.selectbox('Mô hình ảnh', ['clip', 'resnet', 'effnet'], key='image_model')
-        st.selectbox('Mô hình văn bản', ['sbert', 'tfidf', 'clip'], key='text_model')
-        st.slider('Trọng số văn bản (alpha)', 0.0, 1.0, float(RETRIEVAL.FUSION_ALPHA_DEFAULT), 0.05, key='alpha')
+        st.selectbox('Mô hình ảnh', ['clip', 'effnet', 'resnet'], key='image_model')
+        st.selectbox('Mô hình văn bản', ['tfidf', 'sbert', 'clip'], key='text_model')
+        st.slider('Trọng số văn bản (alpha)', 0.0, 1.0, tuned_alpha, 0.05, key='alpha')
+        if recommended_config:
+            st.caption(f'Alpha={tuned_alpha:.2f} được tune trên tập val ({recommended_config}).')
     st.divider()
     admin_mode = st.toggle('Chế độ quản trị', key='admin_mode')
     if admin_mode:
@@ -505,30 +552,73 @@ else:
                         elif kind == 'text':
                             found = retriever.search_by_text(bench_text, model=model, top_k=10) if (bench_text or '').strip() else []
                         else:
-                            found = retriever.search_multimodal(img_path=str(bench_image) if bench_image else None, text=bench_text if (bench_text or '').strip() else None, alpha=float(st.session_state.get('alpha', RETRIEVAL.FUSION_ALPHA_DEFAULT)), top_k=10)
+                            found = retriever.search_hybrid(
+                                img_path=str(bench_image) if bench_image else None,
+                                text=bench_text if (bench_text or '').strip() else None,
+                                alpha=float(st.session_state.get('alpha', tuned_alpha)),
+                                text_model=str(st.session_state.get('text_model', 'tfidf')),
+                                image_model=str(st.session_state.get('image_model', 'clip')),
+                                top_k=10,
+                            )
                         render_product_grid(found[:5], cols=1)
                     except Exception as exc:
                         st.error(str(exc))
     st.divider()
-    metrics_csv = PATHS.REPORTS_DIR / 'metrics.csv'
-    if metrics_csv.exists():
-        st.markdown('**Bảng đánh giá offline**')
-        table = pd.read_csv(metrics_csv).round(4)
-        st.dataframe(table.sort_values(f'mAP@10', ascending=False).reset_index(drop=True), width='stretch', hide_index=True)
+    st.markdown('**Bộ dữ liệu & thiết lập đánh giá**')
+    gt_info = load_ground_truth_info()
+    split_summary = gt_info.get('split_summary') or {}
+    summary_cols = st.columns(4)
+    summary_cols[0].metric('Sản phẩm', f"{len(catalog.df)}")
+    summary_cols[1].metric('Query đánh giá', str(gt_info.get('num_queries', '—')))
+    summary_cols[2].metric('Val / Test', f"{split_summary.get('val', '—')} / {split_summary.get('test', '—')}")
+    summary_cols[3].metric('Alpha tốt nhất (val)', f"{recommended.get('alpha', '—')}")
+    if gt_info.get('strategy'):
+        st.caption(
+            f"Ground truth: `{gt_info['strategy']}` · "
+            f"trung bình {float(gt_info.get('avg_relevant_per_query') or 0):.1f} sản phẩm liên quan/query · "
+            f"alpha tune trên val, báo cáo trên test."
+        )
+
+    st.divider()
+    st.markdown('**Bảng đánh giá offline**')
+    available_reports = [(label, PATHS.REPORTS_DIR / name) for label, name in BENCHMARK_REPORTS]
+    available_reports = [(label, path) for label, path in available_reports if path.exists()]
+    if available_reports:
+        tabs = st.tabs([label for label, _ in available_reports])
+        for tab, (label, path) in zip(tabs, available_reports):
+            with tab:
+                table = pd.read_csv(path).round(4)
+                sort_col = 'mAP@10' if 'mAP@10' in table.columns else table.columns[-1]
+                st.dataframe(table.sort_values(sort_col, ascending=False).reset_index(drop=True), width='stretch', hide_index=True)
+                st.caption(f'{path.name} · {len(table)} phương pháp')
     else:
-        st.caption('Chưa có reports/metrics.csv — chạy pipeline để sinh bảng đánh giá.')
+        st.caption('Chưa có bảng đánh giá — chạy `scripts/05_evaluate_all.py` để sinh.')
 
     st.divider()
     st.markdown('**Biểu đồ so sánh**')
     bar_chart = PATHS.REPORTS_FIGURES_DIR / 'metrics_bar_chart.png'
     recall_curve = PATHS.REPORTS_FIGURES_DIR / 'recall_curve.png'
-    figure_cols = st.columns(2)
-    for column, (path, caption) in zip(figure_cols, ((bar_chart, 'Recall@K & mAP/F1 theo mô hình'), (recall_curve, 'Đường Recall@K'))):
+    alpha_sweep = PATHS.REPORTS_FIGURES_DIR / 'alpha_sweep.png'
+    figure_cols = st.columns(3)
+    for column, (path, caption) in zip(
+        figure_cols,
+        (
+            (bar_chart, 'Recall@K & mAP/F1 theo mô hình'),
+            (recall_curve, 'Đường Recall@K'),
+            (alpha_sweep, 'Quét alpha trên tập val'),
+        ),
+    ):
         with column:
             if path.exists():
                 st.image(Image.open(path), caption=caption, width='stretch')
             else:
-                st.caption(f'Chưa có {path.name} — chạy `scripts/05_evaluate_all.py` để tạo.')
+                st.caption(f'Chưa có {path.name}.')
+
+    best_alpha_table = PATHS.REPORTS_DIR / 'alpha_sweep.csv'
+    if best_alpha_table.exists():
+        with st.expander('Chi tiết quét alpha (val split)', expanded=False):
+            sweep = pd.read_csv(best_alpha_table).round(4)
+            st.dataframe(sweep, width='stretch', hide_index=True)
 
     if PATHS.ERROR_ANALYSIS_MD.exists():
         with st.expander('Phân tích lỗi (reports/error_analysis.md)', expanded=False):
@@ -542,14 +632,4 @@ else:
                         with column:
                             st.image(str(case_path), caption=case_path.stem, width='stretch')
 
-detail_id = st.session_state.pop('detail_pid', None)
-if detail_id:
-    known_similarity = None
-    for item in (st.session_state.get('results') or []):
-        if str(item.get('id')) == str(detail_id):
-            known_similarity = float(item.get('similarity', 0.0))
-            break
-    show_product_detail(catalog, store, str(detail_id), known_similarity)
-
 st.divider()
-st.caption('FashionFinder · tìm kiếm đa phương thức cho thời trang · dữ liệu cục bộ, không gửi ảnh ra ngoài.')

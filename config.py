@@ -1,6 +1,8 @@
 from __future__ import annotations
 import os
+import re
 import sys
+import unicodedata
 
 try:
     import _bootstrap_env  # noqa: F401
@@ -12,7 +14,7 @@ except ImportError:
     import _bootstrap_env  # noqa: F401
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Tuple, Literal
+from typing import Dict, Tuple, Literal, Optional
 PROJECT_ROOT: Path = Path(__file__).parent.resolve()
 
 @dataclass
@@ -23,6 +25,7 @@ class PATHS:
     DATA_CUSTOM_METADATA: Path = PROJECT_ROOT / 'data' / 'custom' / 'metadata.csv'
     DATA_CUSTOM_HUMAN_LABELS: Path = PROJECT_ROOT / 'data' / 'custom' / 'human_labeled.csv'
     DATA_CUSTOM_FILENAME_MAP: Path = PROJECT_ROOT / 'data' / 'custom' / 'filename_to_category.json'
+    DATA_CUSTOM_GARMENT_MAP: Path = PROJECT_ROOT / 'data' / 'custom' / 'filename_to_garment.json'
     DATA_PROCESSED_DIR: Path = PROJECT_ROOT / 'data' / 'processed'
     DATA_PROCESSED_IMAGES: Path = PROJECT_ROOT / 'data' / 'processed' / 'images'
     DATA_PROCESSED_METADATA: Path = PROJECT_ROOT / 'data' / 'processed' / 'metadata.csv'
@@ -82,13 +85,97 @@ class TRAINING:
 @dataclass
 class RETRIEVAL:
     DEFAULT_TOP_K: int = 10
-    DEFAULT_MAX_K: int = 20
+    # The cap used to be 20, which made "show me every white shirt" impossible
+    # even when the catalog had more matches. Brute-force cosine over a few
+    # thousand rows is cheap, so allow a full page of matches.
+    DEFAULT_MAX_K: int = 100
     DEFAULT_IMAGE: Literal['resnet', 'effnet', 'clip'] = 'resnet'
     DEFAULT_TEXT: Literal['tfidf', 'sbert', 'clip'] = 'sbert'
     METRIC: Literal['cosine'] = 'cosine'
     ALGORITHM: Literal['brute', 'ball_tree', 'kd_tree', 'auto'] = 'brute'
     FUSION_ALPHA_DEFAULT: float = 0.5
     OUTFIT_MATCH_FILTER_CATEGORY: bool = True
+
+@dataclass
+class SCORE_CALIBRATION:
+    # Raw cosine is not comparable across models or query lengths: a two-word
+    # TF-IDF query peaks around 0.4 while CLIP text sits near 0.85, so printing
+    # cosine*100 as "match %" showed 1% for perfectly sensible results.
+    # Each tuple is the p10..p90 range of "best relevant item" similarity,
+    # measured on the 115 short validation queries (scripts/08_calibrate_match.py).
+    DEFAULTS: Dict[str, Tuple[float, float]] = field(default_factory=lambda: {
+        'text:tfidf': (0.29, 0.59),
+        'text:sbert': (0.58, 0.79),
+        'text:clip': (0.79, 0.92),
+        'image:resnet': (0.55, 0.82),
+        'image:effnet': (0.67, 0.90),
+        'image:clip': (0.64, 0.92),
+        'hybrid': (0.25, 0.85),
+        'default': (0.0, 1.0),
+    })
+
+
+
+def fold_text(value: object) -> str:
+    
+    text = unicodedata.normalize('NFD', str('' if value is None else value))
+    text = ''.join(ch for ch in text if unicodedata.category(ch) != 'Mn')
+    return text.replace('đ', 'd').replace('Đ', 'd').strip().lower()
+
+# (trigger phrase, garment_type) — phrases are already folded (no diacritics) and
+# are matched longest-first so 'quan jean' beats 'quan', 't-shirt' beats 'shirt'.
+GARMENT_KEYWORDS: Tuple[Tuple[str, str], ...] = (
+    ('dress shirt', 'dress_shirt'), ('office shirt', 'dress_shirt'), ('formal shirt', 'dress_shirt'),
+    ('ao so mi', 'dress_shirt'), ('so mi', 'dress_shirt'), ('somi', 'dress_shirt'), ('shirt', 'dress_shirt'),
+    ('t-shirt', 't_shirt'), ('t shirt', 't_shirt'), ('tshirt', 't_shirt'), ('tee', 't_shirt'),
+    ('ao thun', 't_shirt'), ('thun', 't_shirt'),
+    ('polo shirt', 'polo_shirt'), ('ao polo', 'polo_shirt'), ('polo', 'polo_shirt'),
+    ('blouse', 'blouse'), ('ao kieu', 'blouse'),
+    ('hoodie', 'hoodie'), ('ao hoodie', 'hoodie'),
+    ('sweatshirt', 'sweatshirt'), ('ao ni', 'sweatshirt'),
+    ('sweater', 'sweater'), ('ao len', 'sweater'),
+    ('jacket', 'jacket'), ('ao khoac', 'jacket'), ('khoac', 'jacket'),
+    ('trench coat', 'coat'), ('coat', 'coat'), ('mang to', 'coat'),
+    ('vest', 'vest'), ('gilet', 'vest'),
+    ('jeans', 'jeans'), ('jean', 'jeans'), ('denim pants', 'jeans'), ('quan jean', 'jeans'), ('quan bo', 'jeans'),
+    ('short pants', 'shorts'), ('shorts', 'shorts'), ('short', 'shorts'), ('quan short', 'shorts'), ('quan dua', 'shorts'),
+    ('joggers', 'joggers'), ('jogger', 'joggers'), ('quan jogger', 'joggers'),
+    ('leggings', 'leggings'), ('legging', 'leggings'),
+    ('chinos', 'chinos'), ('chino', 'chinos'), ('quan chino', 'chinos'),
+    ('trousers', 'trousers'), ('trouser', 'trousers'), ('pants', 'trousers'), ('pant', 'trousers'),
+    ('quan tay', 'trousers'), ('quan au', 'trousers'), ('quan dai', 'trousers'),
+    ('maxi skirt', 'skirt'), ('skirt', 'skirt'), ('chan vay', 'skirt'),
+    ('evening gown', 'gown'), ('gown', 'gown'), ('dam da hoi', 'gown'),
+    ('dress', 'dress'), ('vay lien', 'dress'), ('dam', 'dress'), ('vay', 'dress'), ('dams', 'dress'),
+    ('running shoe', 'sneakers'), ('sneakers', 'sneakers'), ('sneaker', 'sneakers'),
+    ('giay the thao', 'sneakers'),
+    ('boots', 'boots'), ('boot', 'boots'), ('bot', 'boots'),
+    ('sandals', 'sandals'), ('sandal', 'sandals'), ('xang dan', 'sandals'),
+    ('loafers', 'loafers'), ('loafer', 'loafers'), ('giay luoi', 'loafers'),
+    ('high heels', 'heels'), ('heels', 'heels'), ('cao got', 'heels'),
+    ('slippers', 'slippers'), ('slipper', 'slippers'), ('dep', 'slippers'),
+    ('backpack', 'backpack'), ('ba lo', 'backpack'),
+    ('tote bag', 'tote_bag'), ('tote', 'tote_bag'),
+    ('clutch', 'clutch'),
+    ('wallet', 'wallet'), ('vi da', 'wallet'),
+    ('handbag', 'handbag'), ('purse', 'handbag'), ('tui xach', 'handbag'), ('tui deo', 'handbag'),
+    ('bra', 'bra'), ('ao nguc', 'bra'),
+    ('lingerie', 'lingerie'), ('do lot nu', 'lingerie'),
+    ('briefs', 'briefs'), ('quan lot', 'briefs'),
+)
+
+_GARMENT_KEYWORDS_SORTED: Tuple[Tuple[str, str], ...] = tuple(
+    sorted(GARMENT_KEYWORDS, key=lambda item: len(item[0]), reverse=True)
+)
+
+def match_garment(value: object, default: Optional[str] = None) -> Optional[str]:
+    
+    haystack = ' ' + re.sub(r'[^a-z0-9]+', ' ', fold_text(value)) + ' '
+    for phrase, garment in _GARMENT_KEYWORDS_SORTED:
+        if f' {phrase} ' in haystack:
+            return garment
+    return default
+
 
 @dataclass
 class CATEGORIES:
@@ -99,6 +186,47 @@ class CATEGORIES:
     COLORS: Tuple[str, ...] = ('white', 'black', 'blue', 'navy', 'gray', 'pink', 'red', 'olive', 'brown', 'beige', 'green', 'yellow', 'purple', 'orange', 'cream', 'khaki', 'maroon', 'teal', 'cyan', 'mustard', 'coral', 'lavender', 'silver', 'charcoal', 'gold', 'mint')
     MATERIALS: Tuple[str, ...] = ('cotton', 'polyester', 'leather', 'denim', 'linen', 'canvas', 'silk', 'wool', 'suede', 'nylon', 'rubber', 'satin')
     STYLES: Tuple[str, ...] = ('casual', 'formal', 'sporty', 'office', 'vintage', 'minimalist', 'streetwear', 'elegant', 'classic', 'modern')
+    # garment_type -> the coarse `category` it belongs to. The scan may only pick
+    # a subtype inside the shelf an item already sits on, so a shoes photo can
+    # never be labelled "jeans".
+    SUB_GARMENTS: Dict[str, Tuple[str, ...]] = field(default_factory=lambda: {
+        'shirt': ('dress_shirt', 't_shirt', 'polo_shirt', 'blouse', 'hoodie', 'sweatshirt', 'sweater', 'jacket', 'coat', 'vest'),
+        'trouser': ('jeans', 'shorts', 'trousers', 'chinos', 'joggers', 'leggings'),
+        'dress': ('dress', 'skirt', 'gown'),
+        'shoes': ('sneakers', 'boots', 'sandals', 'loafers', 'heels', 'slippers'),
+        'bag': ('handbag', 'backpack', 'tote_bag', 'clutch', 'wallet'),
+        'watch': ('wristwatch',),
+        'underwear': ('briefs', 'bra', 'lingerie'),
+    })
+    # Vietnamese label shown in the UI chips / facet panel.
+    GARMENT_LABELS: Dict[str, str] = field(default_factory=lambda: {
+        'dress_shirt': 'Áo sơ mi', 't_shirt': 'Áo thun', 'polo_shirt': 'Áo polo', 'blouse': 'Áo blouse',
+        'hoodie': 'Áo hoodie', 'sweatshirt': 'Áo nỉ', 'sweater': 'Áo len', 'jacket': 'Áo khoác',
+        'coat': 'Áo măng tô', 'vest': 'Áo vest',
+        'jeans': 'Quần jean', 'shorts': 'Quần short', 'trousers': 'Quần tây', 'chinos': 'Quần chinos',
+        'joggers': 'Quần jogger', 'leggings': 'Quần legging',
+        'dress': 'Váy liền', 'skirt': 'Chân váy', 'gown': 'Đầm dạ hội',
+        'sneakers': 'Giày sneaker', 'boots': 'Bốt', 'sandals': 'Sandal', 'loafers': 'Giày lười',
+        'heels': 'Giày cao gót', 'slippers': 'Dép',
+        'handbag': 'Túi xách', 'backpack': 'Ba lô', 'tote_bag': 'Túi tote', 'clutch': 'Túi clutch', 'wallet': 'Ví',
+        'wristwatch': 'Đồng hồ đeo tay',
+        'briefs': 'Quần lót', 'bra': 'Áo ngực', 'lingerie': 'Đồ lót nữ',
+    })
+    # gt -> category, so legacy alias tables (t-shirt -> shirt, jeans -> trouser)
+    # keep working and queries can infer the shelf from the subtype.
+    GARMENT_BY_CATEGORY: Dict[str, str] = field(default_factory=lambda: {
+        garment: category
+        for category, garments in {
+            'shirt': ('dress_shirt', 't_shirt', 'polo_shirt', 'blouse', 'hoodie', 'sweatshirt', 'sweater', 'jacket', 'coat', 'vest'),
+            'trouser': ('jeans', 'shorts', 'trousers', 'chinos', 'joggers', 'leggings'),
+            'dress': ('dress', 'skirt', 'gown'),
+            'shoes': ('sneakers', 'boots', 'sandals', 'loafers', 'heels', 'slippers'),
+            'bag': ('handbag', 'backpack', 'tote_bag', 'clutch', 'wallet'),
+            'watch': ('wristwatch',),
+            'underwear': ('briefs', 'bra', 'lingerie'),
+        }.items()
+        for garment in garments
+    })
 
     def normalize(self, cat: str) -> str:
         if not cat:
@@ -108,7 +236,33 @@ class CATEGORIES:
             return self.ALIAS[c]
         if c in self.FASHION:
             return c
+        # A garment subtype is a valid answer too: 'jeans' lives on the trouser shelf.
+        if c in self.GARMENT_BY_CATEGORY:
+            return self.GARMENT_BY_CATEGORY[c]
         return 'other'
+
+    def normalize_garment(self, garment: str, category: Optional[str] = None) -> str:
+        
+        shelf = self.normalize(category) if category else 'other'
+        raw = fold_text(garment)
+        if raw:
+            token = re.sub(r'[^a-z0-9]+', '_', raw).strip('_')
+            if token in self.GARMENT_BY_CATEGORY:
+                return token if not category or self.GARMENT_BY_CATEGORY[token] == shelf else (shelf if shelf != 'other' else token)
+            found = match_garment(garment)
+            if found:
+                return found if not category or self.GARMENT_BY_CATEGORY[found] == shelf else (shelf if shelf != 'other' else found)
+        return shelf if shelf != 'other' else 'other'
+
+    def match_garment(self, value: object) -> Optional[str]:
+        return match_garment(value)
+
+    def garment_label(self, garment: str) -> str:
+        key = str(garment or '').strip().lower()
+        return self.GARMENT_LABELS.get(key, key)
+
+    def garments_for(self, category: str) -> Tuple[str, ...]:
+        return self.SUB_GARMENTS.get(self.normalize(category), ())
 
 @dataclass
 class EVALUATION:
@@ -145,4 +299,5 @@ RETRIEVAL = RETRIEVAL()
 CATEGORIES = CATEGORIES()
 EVALUATION = EVALUATION()
 ERROR_ANALYSIS = ERROR_ANALYSIS()
+SCORE_CALIBRATION = SCORE_CALIBRATION()
 __all__ = ['PROJECT_ROOT', 'DEVICE', 'PATHS', 'IMAGE_MODELS', 'TEXT_MODELS', 'CLIP', 'TRAINING', 'RETRIEVAL', 'CATEGORIES', 'EVALUATION', 'ERROR_ANALYSIS']

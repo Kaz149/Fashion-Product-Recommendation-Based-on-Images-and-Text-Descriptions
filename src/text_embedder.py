@@ -65,11 +65,13 @@ class TFIDFEmbedder(BaseTextEmbedder, dim=TEXT_MODELS.DIMS['tfidf']):
         self.vec = TfidfVectorizer(max_features=max_features, ngram_range=ngram_range, min_df=min_df, stop_words=stop_words)
         self._fitted = False
 
-    def fit(self, corpus: List[str]) -> None:
+    def fit(self, corpus: List[str], persist: bool=True) -> None:
+   
         self.vec.fit_transform(corpus)
         self._fitted = True
-        PATHS.TFIDF_VECTORIZER.parent.mkdir(parents=True, exist_ok=True)
-        joblib.dump(self.vec, PATHS.TFIDF_VECTORIZER)
+        if persist:
+            PATHS.TFIDF_VECTORIZER.parent.mkdir(parents=True, exist_ok=True)
+            joblib.dump(self.vec, PATHS.TFIDF_VECTORIZER)
         print(f'TF-IDF fitted vocab len={len(self.vec.vocabulary_)}')
 
     @classmethod

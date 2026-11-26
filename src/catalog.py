@@ -5,9 +5,10 @@ from typing import Any, Dict, List, Optional, Sequence
 import pandas as pd
 
 from config import CATEGORIES, RETRIEVAL
+from src.calibration import attach_match_scores, method_key
 from src.filters import FACET_COLUMNS, build_mask, facet_counts, norm_value
 
-PRODUCT_FIELDS = ('id', 'product_name', 'description', 'category', 'color', 'material', 'style', 'image_path')
+PRODUCT_FIELDS = ('id', 'product_name', 'description', 'category', 'garment_type', 'color', 'material', 'style', 'image_path')
 
 
 def _row_to_product(row: Any, owner: Any = None) -> Dict[str, Any]:
@@ -37,10 +38,15 @@ class Catalog:
         if self._df is None:
             df = self.retriever.load_metadata().copy()
             df['id'] = df['id'].astype(str)
-            for column in ('category', 'color', 'material', 'style'):
+            for column in ('category', 'garment_type', 'color', 'material', 'style'):
                 if column in df.columns:
                     df[column] = df[column].map(norm_value)
             df['category'] = df['category'].map(CATEGORIES.normalize)
+            if 'garment_type' not in df.columns:
+                from config import match_garment
+                df['garment_type'] = df.apply(lambda row: CATEGORIES.normalize_garment(match_garment(f"{row.get('product_name', '')} {row.get('description', '')}"), row['category']), axis=1)
+            else:
+                df['garment_type'] = df.apply(lambda row: CATEGORIES.normalize_garment(row.get('garment_type', ''), row['category']), axis=1)
             self._df = df.reset_index(drop=True)
         return self._df
 
@@ -115,25 +121,46 @@ class Catalog:
             return []
 
         if mode == 'text' or (mode == 'hybrid' and has_text and not has_image):
+            effective_mode, effective_model = 'text', model_text
             raw = self.retriever.search_by_text(query, model=model_text, top_k=top_k, filters=filters)
         elif mode == 'image' or (mode == 'hybrid' and has_image and not has_text):
+            effective_mode, effective_model = 'image', model_image
             raw = self.retriever.search_by_image(image_path, model=model_image, top_k=top_k, filters=filters)
         else:
-            raw = self.retriever.search_multimodal(
-                img_path=image_path if has_image else None,
-                text=query if has_text else None,
-                alpha=alpha,
-                top_k=top_k,
-                filters=filters,
-                attribute_boost=True,
-            )
+            effective_mode, effective_model = 'hybrid', None
+            # Late fusion scores the best text encoder and the best image encoder
+            # independently, which benchmarked clearly above averaging the two
+            # CLIP vectors into one query (see reports/metrics.csv).
+            search_hybrid = getattr(self.retriever, 'search_hybrid', None)
+            if callable(search_hybrid):
+                raw = search_hybrid(
+                    text=query if has_text else None,
+                    img_path=image_path if has_image else None,
+                    alpha=alpha,
+                    text_model=model_text,
+                    image_model=model_image,
+                    top_k=top_k,
+                    filters=filters,
+                    attribute_boost=True,
+                )
+            else:
+                raw = self.retriever.search_multimodal(
+                    img_path=image_path if has_image else None,
+                    text=query if has_text else None,
+                    alpha=alpha,
+                    top_k=top_k,
+                    filters=filters,
+                    attribute_boost=True,
+                )
         blocked = {str(pid) for pid in exclude}
-        return [self._finalize(item) for item in raw if str(item.get('id')) not in blocked]
+        results = [self._finalize(item) for item in raw if str(item.get('id')) not in blocked]
+        return attach_match_scores(results, method_key(effective_mode, effective_model))
 
     def _finalize(self, item: Dict[str, Any]) -> Dict[str, Any]:
         product = dict(item)
         product['id'] = str(product.get('id', ''))
         product['category'] = CATEGORIES.normalize(str(product.get('category', '')))
+        product['garment_type'] = CATEGORIES.normalize_garment(product.get('garment_type', ''), product['category'])
         for field in ('color', 'material', 'style'):
             product[field] = norm_value(product.get(field, ''))
         product['similarity'] = float(max(0.0, min(1.0, float(product.get('similarity', 0.0)))))
@@ -165,7 +192,7 @@ class Catalog:
             out.append(item)
             if len(out) >= top_k:
                 break
-        return out
+        return attach_match_scores(out, method_key('image', model))
 
     def outfit_targets(self, product_id: Any) -> List[str]:
         product = self.get(product_id)

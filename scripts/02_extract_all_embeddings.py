@@ -1,5 +1,5 @@
 from __future__ import annotations
-import argparse, os, pickle, sys, warnings
+import argparse, os, pickle, sys
 from pathlib import Path
 SCRIPT_DIR_TMP = Path(__file__).resolve().parent
 PROJECT_ROOT_TMP = SCRIPT_DIR_TMP.parent
@@ -68,12 +68,12 @@ def main() -> None:
     print()
     if args.type in {'image', 'all'}:
         print('-' * 72)
-        print('[STEP 1] Extract IMAGE embeddings (4 models)')
+        print('[STEP 1] Extract IMAGE embeddings (3 models)')
         print('-' * 72)
         image_embedders = [('resnet50', 'resnet', PATHS.EMB_RESNET50), ('efficientnet_b0', 'effnet', PATHS.EMB_EFFNET_B0), ('clip_image', 'clip', PATHS.EMB_CLIP_IMAGE)]
         for idx, (name, cls_name, path) in enumerate(image_embedders, 1):
             dim = IMAGE_MODELS.DIMS[cls_name]
-            banner = f'[Image {idx}/4] {name} embedding ... dim={dim}'
+            banner = f'[Image {idx}/3] {name} embedding ... dim={dim}'
             print()
             print(banner)
             skip_reason = None
@@ -84,23 +84,13 @@ def main() -> None:
                 result_entries.append({'group': 'image', 'name': name, 'path': path, 'status': 'skipped', 'reason': skip_reason})
                 continue
             arr = None
-            scratch_warned = False
-            try:
-                embedder = get_image_embedder(cls_name)
-                arr = embedder.embed_batch(image_paths, batch_size=args.batch_size, verbose=True)
-            except Exception as e:
-                if cls_name == 'scratch':
-                    warnings.warn(f'scratch checkpoint not found, skipping. Run 02_train_scratch_cnn.py first. (Lý do chi tiết: {e})', stacklevel=2)
-                    scratch_warned = True
-                    arr = np.zeros((N, IMAGE_MODELS.DIMS['scratch']), dtype=np.float32)
-                else:
-                    raise
+            embedder = get_image_embedder(cls_name)
+            arr = embedder.embed_batch(image_paths, batch_size=args.batch_size, verbose=True)
             arr = arr.astype(np.float32)
             np.save(path, arr)
             sz_mb = os.path.getsize(path) / 1000000.0
-            status = 'saved (scratch-zeros-placeholder)' if scratch_warned else 'saved'
             print(f'  Saved {path.name} shape {arr.shape} file_size_mb={sz_mb:.1f}MB')
-            result_entries.append({'group': 'image', 'name': name, 'path': path, 'status': status, 'reason': '' if not scratch_warned else 'scratch ckpt missing → zeros placeholder'})
+            result_entries.append({'group': 'image', 'name': name, 'path': path, 'status': 'saved', 'reason': ''})
     if args.type in {'text', 'all'}:
         print()
         print('-' * 72)

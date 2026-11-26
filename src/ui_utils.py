@@ -7,10 +7,11 @@ import streamlit as st
 from PIL import Image
 
 from config import PATHS
+from src.calibration import display_score
 from src.filters import FACET_LABELS, facet_options, filter_summary
 from src.user_store import UserStore
 
-FACET_ORDER: tuple = ('category', 'color', 'material', 'style', 'gender')
+FACET_ORDER: tuple = ('category', 'garment_type', 'color', 'material', 'style', 'gender')
 def load_image_safe(img_path: str | Path, size: tuple | None = None, thumb: tuple = (600, 600)) -> Image.Image | None:
     try:
         img = Image.open(img_path).convert('RGB')
@@ -48,11 +49,16 @@ def inject_css() -> None:
 
 
 def chips_html(product: Dict[str, Any]) -> str:
-    parts = [
+    from config import CATEGORIES
+    parts = []
+    garment = str(product.get('garment_type', '')).strip()
+    if garment:
+        parts.append(CATEGORIES.garment_label(garment))
+    parts.extend(
         str(product.get(field, '')).strip()
-        for field in ('category', 'color', 'material', 'style')
+        for field in ('color', 'material', 'style')
         if str(product.get(field, '')).strip()
-    ]
+    )
     return ''.join(f'<span class="ff-chip">{part}</span>' for part in parts)
 
 
@@ -68,7 +74,7 @@ def favorite_toggle(store: UserStore, product_id: Any, key: str, width: str = 's
         st.rerun()
 
 
-def product_card(product: Dict[str, Any], store: UserStore, key_prefix: str, show_match: bool = True, on_detail_key: str = 'open_detail') -> None:
+def product_card(product: Dict[str, Any], store: UserStore, key_prefix: str, show_match: bool = True) -> None:
     with st.container(border=True):
         image_path = str(product.get('image_path', ''))
         if image_path and Path(image_path).exists():
@@ -82,15 +88,9 @@ def product_card(product: Dict[str, Any], store: UserStore, key_prefix: str, sho
         st.markdown(f'**{str(product.get("product_name", "")).strip() or "Sản phẩm"}**')
         st.markdown(chips_html(product), unsafe_allow_html=True)
         if show_match and 'similarity' in product:
-            score = float(product.get('similarity', 0.0))
-            st.progress(min(1.0, max(0.0, score)), text=f'Độ khớp {score:.0%}')
-        cols = st.columns([1, 1])
-        with cols[0]:
-            favorite_toggle(store, product.get('id', ''), key=f'{key_prefix}_fav_{product.get("id", "")}', width='stretch')
-        with cols[1]:
-            if st.button('Chi tiết', key=f'{key_prefix}_open_{product.get("id", "")}', width='stretch'):
-                st.session_state[on_detail_key] = str(product.get('id', ''))
-                st.rerun()
+            score = display_score(product)
+            st.progress(score, text=f'Độ khớp {score:.0%}')
+        favorite_toggle(store, product.get('id', ''), key=f'{key_prefix}_fav_{product.get("id", "")}', width='stretch')
 
 
 def render_results(results: Sequence[Dict[str, Any]], store: UserStore, cols: int = 4, show_match: bool = True, key_prefix: str = 'res', empty_text: str = 'Không tìm thấy sản phẩm nào phù hợp. Thử bỏ bớt bộ lọc hoặc mô tả khác.') -> None:
@@ -104,7 +104,7 @@ def render_results(results: Sequence[Dict[str, Any]], store: UserStore, cols: in
                 product_card(product, store, key_prefix=f'{key_prefix}_{start + offset}', show_match=show_match)
 
 
-def render_compact_row(results: Sequence[Dict[str, Any]], store: UserStore, key_prefix: str, cols: int = 4, allow_detail: bool = True) -> None:
+def render_compact_row(results: Sequence[Dict[str, Any]], store: UserStore, key_prefix: str, cols: int = 4) -> None:
     if not results:
         st.caption('Chưa có gợi ý.')
         return
@@ -115,17 +115,11 @@ def render_compact_row(results: Sequence[Dict[str, Any]], store: UserStore, key_
             if image_path and Path(image_path).exists():
                 st.image(image_path, width=200)
             st.caption(f"{str(product.get('product_name', ''))[:38]}")
-            if allow_detail:
-                actions = st.columns([1, 1])
-            else:
-                actions = [st.container()]
-            with actions[0]:
-                favorite_toggle(store, product.get('id', ''), key=f'{key_prefix}_fav_{product.get("id", "")}')
-            if allow_detail:
-                with actions[1]:
-                    if st.button('Chi tiết', key=f'{key_prefix}_open_{product.get("id", "")}', width='stretch'):
-                        st.session_state['detail_pid'] = str(product.get('id', ''))
-                        st.rerun()
+            garment = str(product.get('garment_type', '')).strip()
+            if garment:
+                from config import CATEGORIES
+                st.caption(CATEGORIES.garment_label(garment))
+            favorite_toggle(store, product.get('id', ''), key=f'{key_prefix}_fav_{product.get("id", "")}')
 
 
 def render_product_grid(results: List[Dict[str, Any]], cols: int = 5, caption_template: str = '{product_name}\n{category} | {color} | sim={similarity:.3f}', show_explanation: bool = False) -> None:
@@ -177,7 +171,11 @@ def render_facet_panel(catalog: Any, filters: Optional[Dict[str, Any]], key_pref
             continue
         shown += 1
         selected = [value for value in (filters.get(column) or []) if value in options]
-        labels = {value: f'{value} ({count})' for value, count in counts.get(column, [])}
+        if column == 'garment_type':
+            from config import CATEGORIES
+            labels = {value: f'{CATEGORIES.garment_label(value)} ({count})' for value, count in counts.get(column, [])}
+        else:
+            labels = {value: f'{value} ({count})' for value, count in counts.get(column, [])}
         matching = sum(count for _, count in counts.get(column, []))
         label = FACET_LABELS.get(column, column)
         if total is not None and matching < int(total):
@@ -243,40 +241,6 @@ def status_strip(catalog: Any, device: str, extra: str = '') -> None:
 
 def empty_state(message: str, hint: str = '') -> None:
     st.markdown(f'<div class="ff-hero"><h2>{message}</h2><p>{hint}</p></div>', unsafe_allow_html=True)
-
-@st.dialog('Chi tiết sản phẩm', width='large')
-def show_product_detail(catalog: Any, store: UserStore, product_id: str, similarity: Optional[float] = None) -> None:
-    product = catalog.get(product_id)
-    if product is None:
-        st.error('Không tìm thấy sản phẩm này.')
-        return
-    store.record_view(product_id)
-    left, right = st.columns([1, 1])
-    with left:
-        image_path = str(product.get('image_path', ''))
-        if image_path and Path(image_path).exists():
-            st.image(image_path, width=200)
-    with right:
-        st.subheader(str(product.get('product_name', 'Sản phẩm')))
-        st.markdown(chips_html(product), unsafe_allow_html=True)
-        st.caption(f"Mã sản phẩm · {product.get('id', '')}")
-        if similarity is not None:
-            st.progress(min(1.0, max(0.0, float(similarity))), text=f'Độ khớp với truy vấn {float(similarity):.0%}')
-        if product.get('description'):
-            with st.expander('Mô tả', expanded=True):
-                st.write(str(product['description']))
-        favorite_toggle(store, product_id, key=f'detail_fav_{product_id}')
-        st.divider()
-        targets = catalog.outfit_targets(product_id)
-        if targets:
-            st.markdown('**Phối cùng sản phẩm này**')
-            picked = st.pills('Danh mục', options=targets, default=targets[0], key=f'detail_target_{product_id}', label_visibility='collapsed')
-            mode = st.radio('Kiểu phối màu', options=['tone_on_tone', 'contrast'], format_func=lambda m: 'Ton-sur-ton' if m == 'tone_on_tone' else 'Tương phản', horizontal=True, key=f'detail_mode_{product_id}')
-            render_compact_row(catalog.complete_the_look(product_id, target_category=picked, mode=mode, top_k=4), store, key_prefix=f'detail_look_{product_id}', allow_detail=False)
-    st.divider()
-    st.markdown('**Sản phẩm tương tự**')
-    render_compact_row(catalog.similar(product_id, top_k=4), store, key_prefix=f'detail_sim_{product_id}', allow_detail=False)
-
 
 def render_shelf(title: str, products: Sequence[Dict[str, Any]], store: UserStore, key_prefix: str, cols: int = 6) -> None:
     if not products:

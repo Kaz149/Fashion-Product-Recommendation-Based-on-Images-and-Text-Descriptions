@@ -5,16 +5,16 @@ import os
 import sys
 from pathlib import Path
 
-# Allow network access for this script even though _bootstrap_env pins offline=1.
+
 os.environ["HF_HUB_OFFLINE"] = "0"
 os.environ["TRANSFORMERS_OFFLINE"] = "0"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT))
-import _bootstrap_env  
+import _bootstrap_env  # noqa: F401  (env pinning; offline already overridden above)
 
-from config import TEXT_MODELS, CLIP as CLIP_CFG, DEVICE
+from config import TEXT_MODELS, CLIP as CLIP_CFG
 
 SBERT_NAME = TEXT_MODELS.SBERT_NAME
 CLIP_NAME = CLIP_CFG.MODEL_NAME

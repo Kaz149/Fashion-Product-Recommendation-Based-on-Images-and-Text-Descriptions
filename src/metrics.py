@@ -53,7 +53,20 @@ def f1_at_k(retrieved_ids: list, relevant_ids: Any, k: int) -> float:
     r = recall_at_k(retrieved_ids, relevant_ids, k)
     return 2 * p * r / (p + r + eps)
 
-def evaluate_method(method_name: str, retriever: Any, query_ids: list, relevant_per_query: Dict, mode_config: dict, k_list: Optional[Tuple[int, ...]]=None) -> Dict:
+def ndcg_at_k(retrieved_ids: list, relevant_ids: Any, k: int) -> float:
+    import math
+    rel_set = _as_set(relevant_ids)
+    if not rel_set:
+        return 0.0
+    dcg = 0.0
+    for i, rid in enumerate(retrieved_ids[:k]):
+        if str(rid) in rel_set:
+            dcg += 1.0 / math.log2(i + 2)
+    ideal_hits = min(k, len(rel_set))
+    idcg = sum((1.0 / math.log2(i + 2) for i in range(ideal_hits)))
+    return dcg / idcg if idcg > 0 else 0.0
+
+def evaluate_method(method_name: str, retriever: Any, query_ids: list, relevant_per_query: Dict, mode_config: dict, k_list: Optional[Tuple[int, ...]]=None, query_texts: Optional[Dict[str, str]]=None) -> Dict:
     if k_list is None:
         k_list = EVALUATION.K_LIST
     max_k = max(k_list)
@@ -62,6 +75,7 @@ def evaluate_method(method_name: str, retriever: Any, query_ids: list, relevant_
     per_query_r = {k: [] for k in k_list}
     per_query_ap = {k: [] for k in k_list}
     per_query_f1 = {k: [] for k in k_list}
+    per_query_ndcg = {k: [] for k in k_list}
     n_queries = len(query_ids)
     valid_query_count = 0
     mode = mode_config['mode']
@@ -88,7 +102,11 @@ def evaluate_method(method_name: str, retriever: Any, query_ids: list, relevant_
         color = str(row.get('color', '')).strip()
         material = str(row.get('material', '')).strip()
         style = str(row.get('style', '')).strip()
-        query_text = ' '.join([product_name, description, category, color, material, style]).strip()
+        override = (query_texts or {}).get(qid_str)
+        if override:
+            query_text = str(override).strip()
+        else:
+            query_text = ' '.join([product_name, description, category, color, material, style]).strip()
         results = []
         if mode == 'image':
             # Exclude the query item itself: it is always its own nearest neighbour,
@@ -106,6 +124,20 @@ def evaluate_method(method_name: str, retriever: Any, query_ids: list, relevant_
             alpha = mode_config.get('alpha', 0.5)
             results = retriever.search_multimodal(img_path=img_path, text=query_text, alpha=alpha, top_k=max_k + 1)
             results = [r for r in results if str(r.get('id', '')) != qid_str]
+        elif mode == 'hybrid_late':
+            if not query_text:
+                query_text = product_name or 'fashion item'
+            results = retriever.search_hybrid(
+                text=query_text,
+                img_path=img_path,
+                alpha=mode_config.get('alpha', 0.5),
+                text_model=mode_config.get('text_model', 'sbert'),
+                image_model=mode_config.get('image_model', 'clip'),
+                top_k=max_k + 1,
+                exclude=[qid_str],
+                attribute_boost=mode_config.get('attribute_boost', False),
+            )
+            results = [r for r in results if str(r.get('id', '')) != qid_str]
         results = results[:max_k]
         retrieved_ids = [str(r.get('id', '')) for r in results]
         for k in k_list:
@@ -113,10 +145,12 @@ def evaluate_method(method_name: str, retriever: Any, query_ids: list, relevant_
             r = recall_at_k(retrieved_ids, relevant_ids, k)
             ap = average_precision_at_k(retrieved_ids, relevant_ids, k)
             f1 = f1_at_k(retrieved_ids, relevant_ids, k)
+            ndcg = ndcg_at_k(retrieved_ids, relevant_ids, k)
             per_query_p[k].append(p)
             per_query_r[k].append(r)
             per_query_ap[k].append(ap)
             per_query_f1[k].append(f1)
+            per_query_ndcg[k].append(ndcg)
     result: Dict[str, Any] = {'method': method_name, 'n_queries': n_queries, 'n_valid_queries': valid_query_count}
     for k in k_list:
         vals = per_query_r[k]
@@ -129,4 +163,7 @@ def evaluate_method(method_name: str, retriever: Any, query_ids: list, relevant_
     for k in k_list:
         vals = per_query_f1[k]
         result[f'F1@{k}'] = float(np.mean(vals)) if vals else 0.0
+    for k in k_list:
+        vals = per_query_ndcg[k]
+        result[f'NDCG@{k}'] = float(np.mean(vals)) if vals else 0.0
     return result

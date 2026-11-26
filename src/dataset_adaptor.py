@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
 import pandas as pd
 from PIL import Image, ImageOps, UnidentifiedImageError
-from config import CATEGORIES, PATHS
-REQUIRED_COLUMNS = ['id', 'image_path', 'product_name', 'description', 'color', 'material', 'style', 'category']
+from config import CATEGORIES, PATHS, match_garment
+REQUIRED_COLUMNS = ['id', 'image_path', 'product_name', 'description', 'color', 'material', 'style', 'category', 'garment_type']
 IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png'}
 _IMAGENET_TO_CATEGORY = {'n02916936': 'shirt', 'n04133789': 'shoes', 'n03047690': 'shoes', 'n02747177': 'bag', 'n04325704': 'watch', 'n03450230': 'dress', 'n02807133': 'underwear'}
 _FILENAME_KEYWORDS = {'shirt': ['t-shirt', 'tshirt', 'tee', 'shirt', 'blouse', 'top', 'polo', 'sweater', 'hoodie', 'jacket', 'coat', 'cardigan', 'vest', 'jersey'], 'trouser': ['trouser', 'pant', 'pants', 'jeans', 'jean', 'short', 'shorts', 'chino', 'jogger', 'legging'], 'shoes': ['shoes', 'shoe', 'sneaker', 'sneakers', 'boot', 'boots', 'sandal', 'sandals', 'footwear', 'loafer', 'heel', 'heels', 'slipper', 'sock'], 'bag': ['bag', 'purse', 'backpack', 'handbag', 'tote', 'clutch', 'wallet', 'satchel', 'duffel'], 'watch': ['watch', 'wristwatch', 'clock', 'stopwatch'], 'dress': ['dress', 'gown', 'skirt', 'outfit', 'frock', 'jumpsuit', 'romper'], 'underwear': ['underwear', 'underpant', 'brief', 'bra', 'panties', 'lingerie', 'bikini', 'swimsuit', 'maillot']}
@@ -28,16 +28,148 @@ def filter_fashion_only(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             kept.append(r)
     return kept
 
+
+_GARMENT_PROMPTS: Dict[str, str] = {
+    'dress_shirt': 'a formal button-up dress shirt',
+    't_shirt': 'a plain cotton t-shirt with short sleeves',
+    'polo_shirt': 'a polo shirt with a collar and a few buttons',
+    'blouse': 'a loose light women blouse',
+    'hoodie': 'a hooded sweatshirt with a hood',
+    'sweatshirt': 'a crewneck sweatshirt without a hood',
+    'sweater': 'a knitted woollen sweater',
+    'jacket': 'a short casual jacket',
+    'coat': 'a long trench coat',
+    'vest': 'a sleeveless vest gilet',
+    'jeans': 'a pair of blue denim jeans with rivets and a yoke',
+    'shorts': 'a pair of very short pants ending above the knee',
+    'trousers': 'a pair of long tailored trousers with creases',
+    'chinos': 'a pair of casual chino pants',
+    'joggers': 'a pair of elastic joggers sweatpants',
+    'leggings': 'a pair of skin tight leggings',
+    'dress': 'a one piece dress',
+    'skirt': 'a skirt without trousers legs',
+    'gown': 'a floor length evening gown',
+    'sneakers': 'a pair of lace up sneakers',
+    'boots': 'a pair of high boots covering the ankle',
+    'sandals': 'a pair of open strappy sandals',
+    'loafers': 'a pair of slip on leather loafers',
+    'heels': 'a pair of high heeled shoes',
+    'slippers': 'a pair of soft house slippers',
+    'handbag': 'a women handbag with a handle',
+    'backpack': 'a backpack with two shoulder straps',
+    'tote_bag': 'a large open tote bag',
+    'clutch': 'a small clutch purse without a strap',
+    'wallet': 'a flat folding wallet',
+    'wristwatch': 'a wristwatch with a strap',
+    'briefs': 'a pair of briefs underwear',
+    'bra': 'a bra',
+    'lingerie': 'a lace lingerie set',
+}
+
+
+class GarmentClassifier:
+    
+
+    def __init__(self, min_score: float = 0.15, min_margin: float = 0.002):
+        self.min_score = min_score
+        self.min_margin = min_margin
+        self._image_embedder = None
+        self._text_embedder = None
+        self._prompt_cache: Dict[str, Any] = {}
+
+    def _ensure(self) -> bool:
+        if self._image_embedder is not None and self._text_embedder is not None:
+            return True
+        try:
+            from src.image_embedder import get_image_embedder
+            from src.text_embedder import get_text_embedder
+            self._image_embedder = get_image_embedder('clip')
+            self._text_embedder = get_text_embedder('clip')
+            return True
+        except Exception:
+            self._image_embedder = self._text_embedder = None
+            return False
+
+    def _prompts_for(self, candidates: Tuple[str, ...]):
+        import numpy as np
+        key = '|'.join(candidates)
+        cached = self._prompt_cache.get(key)
+        if cached is None:
+            texts = []
+            for garment in candidates:
+                phrase = _GARMENT_PROMPTS.get(garment) or garment.replace('_', ' ')
+                texts.append(f'a photo of {phrase}')
+            cached = np.asarray(self._text_embedder.embed_batch(texts, verbose=False), dtype=np.float32)
+            self._prompt_cache[key] = cached
+        return cached
+
+    def classify(self, image_paths: List[Path], categories: List[str], verbose: bool = True) -> List[Optional[str]]:
+        
+        import numpy as np
+
+        results: List[Optional[str]] = [None] * len(image_paths)
+        pending = [i for i, cat in enumerate(categories) if CATEGORIES.garments_for(cat)]
+        if not pending or not self._ensure():
+            return results
+        try:
+            embeddings = np.asarray(
+                self._image_embedder.embed_batch([image_paths[i] for i in pending], verbose=verbose),
+                dtype=np.float32,
+            )
+        except Exception:
+            return results
+        if embeddings.size == 0:
+            return results
+        # Groups share a candidate set, so each shelf is scored with one matmul.
+        groups: Dict[Tuple[str, ...], List[int]] = {}
+        for local, index in enumerate(pending):
+            groups.setdefault(CATEGORIES.garments_for(categories[index]), []).append(local)
+        for candidates, locals_ in groups.items():
+            matrix = self._prompts_for(candidates)
+            sims = embeddings[locals_] @ matrix.T
+            for row, local in zip(sims, locals_):
+                order = np.argsort(row)[::-1]
+                best = float(row[order[0]])
+                second = float(row[order[1]]) if len(order) > 1 else 0.0
+                # The shelf is already known and every candidate is a sibling, so
+                # top-1 is meaningful as long as CLIP is not simply unsure.
+                if best >= self.min_score and (best - second) >= self.min_margin:
+                    results[pending[local]] = candidates[int(order[0])]
+        return results
+
 class DatasetLoader:
 
-    def __init__(self, format: Literal['A', 'B', 'C'], dataset_path: str | Path):
+    def __init__(self, format: Literal['A', 'B', 'C'], dataset_path: str | Path,
+                 garment_mode: Literal['auto', 'filename', 'clip', 'off'] = 'auto'):
         self.format: Literal['A', 'B', 'C'] = format
         self.dataset_path: Path = Path(dataset_path)
         self._resnet_model = None
         self._resnet_transform = None
         self._resnet_classes = None
         self._filename_map: Dict[str, str] = {}
+        self._filename_garment_map: Dict[str, str] = {}
+        self.garment_mode = garment_mode
         self._load_filename_map_override()
+        self._load_filename_garment_override()
+
+    def _load_filename_map_override(self) -> None:
+        map_path = PATHS.DATA_CUSTOM_FILENAME_MAP
+        if map_path.exists():
+            try:
+                with open(map_path, 'r', encoding='utf-8') as f:
+                    self._filename_map = json.load(f)
+            except Exception:
+                self._filename_map = {}
+
+    def _load_filename_garment_override(self) -> None:
+        map_path = PATHS.DATA_CUSTOM_GARMENT_MAP
+        if map_path.exists():
+            try:
+                with open(map_path, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                self._filename_garment_map = {str(k): str(v) for k, v in data.items()}
+            except Exception:
+                self._filename_garment_map = {}
 
     def _load_filename_map_override(self) -> None:
         map_path = PATHS.DATA_CUSTOM_FILENAME_MAP
@@ -58,9 +190,10 @@ class DatasetLoader:
                 continue
             raw_category = category_dir.name
             normalized_cat = CATEGORIES.normalize(raw_category)
+            garment = match_garment(raw_category) or normalized_cat
             for img_file in sorted(category_dir.iterdir()):
                 if img_file.is_file() and img_file.suffix.lower() in IMAGE_EXTENSIONS:
-                    rows.append({'id': f'prod_{idx:06d}', 'image_path': str(img_file.resolve()), 'product_name': '', 'description': '', 'color': '', 'material': '', 'style': '', 'category': normalized_cat, '_raw_image_path': img_file.resolve()})
+                    rows.append({'id': f'prod_{idx:06d}', 'image_path': str(img_file.resolve()), 'product_name': '', 'description': '', 'color': '', 'material': '', 'style': '', 'category': normalized_cat, 'garment_type': garment, '_raw_image_path': img_file.resolve()})
                     idx += 1
         return rows
 
@@ -95,7 +228,7 @@ class DatasetLoader:
             if not p.is_absolute():
                 p = (base_dir / p).resolve()
             cat_raw = str(r['category']).strip()
-            rows.append({'id': str(r['id']).strip() or '', 'image_path': str(p), 'product_name': str(r['product_name']).strip(), 'description': str(r['description']).strip(), 'color': str(r['color']).strip(), 'material': str(r['material']).strip(), 'style': str(r['style']).strip(), 'category': CATEGORIES.normalize(cat_raw), '_raw_image_path': p})
+            rows.append({'id': str(r['id']).strip() or '', 'image_path': str(p), 'product_name': str(r['product_name']).strip(), 'description': str(r['description']).strip(), 'color': str(r['color']).strip(), 'material': str(r['material']).strip(), 'style': str(r['style']).strip(), 'category': CATEGORIES.normalize(cat_raw), 'garment_type': str(r.get('garment_type', '')).strip(), '_raw_image_path': p})
         for i, row in enumerate(rows, 1):
             if not row['id']:
                 row['id'] = f'prod_{i:06d}'
@@ -173,7 +306,7 @@ class DatasetLoader:
             _iter = img_files
         for idx, img_file in enumerate(_iter, 1):
             pred_cat = self._predict_category_flatfolder(img_file)
-            rows.append({'id': f'prod_{idx:06d}', 'image_path': str(img_file.resolve()), 'product_name': '', 'description': '', 'color': '', 'material': '', 'style': '', 'category': pred_cat, '_raw_image_path': img_file.resolve()})
+            rows.append({'id': f'prod_{idx:06d}', 'image_path': str(img_file.resolve()), 'product_name': '', 'description': '', 'color': '', 'material': '', 'style': '', 'category': pred_cat, 'garment_type': '', '_raw_image_path': img_file.resolve()})
         return rows
 
     def load_rows(self) -> List[Dict[str, Any]]:
@@ -185,7 +318,45 @@ class DatasetLoader:
             rows = self._load_format_c()
         else:
             raise ValueError(f'Unknown format: {self.format}')
-        return filter_fashion_only(rows)
+        rows = filter_fashion_only(rows)
+        if self.garment_mode != 'off':
+            rows = self._assign_garments(rows)
+        return rows
+
+    def _assign_garments(self, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        # Pass 1: filename/keyword (free, no vision) — covers descriptive filenames
+        # and folder names, plus any explicit user mapping file.
+        for row in rows:
+            row.setdefault('garment_type', str(row.get('garment_type', '')).strip())
+            if not row['garment_type']:
+                fname = Path(row.get('image_path') or row.get('_raw_image_path') or '').name
+                garment = self._filename_garment_map.get(fname) or match_garment(fname) or ''
+                if garment:
+                    row['garment_type'] = garment
+        # Pass 2: CLIP zero-shot for anything still untagged.
+        if self.garment_mode in ('auto', 'clip'):
+            pending = [row for row in rows if not row.get('garment_type')]
+            if pending:
+                garment_tag = GarmentClassifier().classify(
+                    [Path(row.get('image_path') or row.get('_raw_image_path')) for row in pending],
+                    [row['category'] for row in pending],
+                    verbose=bool(pending),
+                )
+                for row, garment in zip(pending, garment_tag):
+                    if garment:
+                        row['garment_type'] = garment
+        # Pass 3: honest fallback — the shelf name tells the shop the exact type
+        # is not yet known.
+        from collections import Counter
+        seen_garments: Dict[str, int] = Counter()
+        for row in rows:
+            garment = CATEGORIES.normalize_garment(row.get('garment_type', ''), row['category'])
+            row['garment_type'] = garment
+            seen_garments[garment] += 1
+        if rows:
+            top = ', '.join(f'{g}: {c}' for g, c in seen_garments.most_common(6))
+            print(f'  [GARMENT] {len(rows)} items tagged · {top}')
+        return rows
 _COLOR_PROTOTYPES = {'white': (245, 245, 245), 'black': (22, 22, 22), 'charcoal': (54, 54, 54), 'gray': (128, 128, 128), 'silver': (192, 192, 192), 'cream': (240, 230, 205), 'red': (200, 30, 30), 'maroon': (128, 20, 30), 'coral': (240, 120, 100), 'orange': (235, 130, 40), 'gold': (212, 175, 55), 'mustard': (220, 180, 40), 'yellow': (240, 210, 60), 'beige': (220, 200, 170), 'khaki': (195, 175, 130), 'brown': (120, 70, 30), 'olive': (110, 110, 60), 'green': (30, 150, 70), 'mint': (170, 230, 190), 'teal': (0, 150, 150), 'cyan': (60, 200, 230), 'blue': (30, 80, 200), 'navy': (20, 30, 80), 'purple': (130, 60, 180), 'lavender': (200, 180, 230), 'pink': (240, 150, 180)}
 
 def extract_color_from_image(img_path: str | Path | None) -> Optional[str]:
@@ -325,18 +496,19 @@ class MetadataGenerator:
             return rng.choice(valid_pref)
         return rng.choice(styles)
 
-    def _build_product_name(self, color: str, material: str, style: str, category: str, rng: random.Random) -> str:
+    def _build_product_name(self, color: str, material: str, style: str, category: str, rng: random.Random, garment: str = '') -> str:
         adj = rng.choice(_ENGLISH_ADJECTIVE)
-        cat_label = category
+        cat_label = (garment or category).replace('_', ' ')
         parts = [color.capitalize(), style, material, cat_label]
         if rng.random() < 0.5:
             parts.insert(0, adj)
         return ' '.join((p for p in parts if p)).capitalize()
 
-    def _build_description(self, color: str, material: str, style: str, category: str, product_name: str, rng: random.Random) -> str:
-        templates_eng = [f'{product_name} crafted from high-quality {material}. Perfect for {style} occasions.', f'Made of premium {material} in {color}, this {category} offers {style} comfort and style.', f'A {style} {category} in {color} {material}. Ideal for everyday wear.', f'High-quality {color} {category} made of {material}. {style} design for versatile use.']
+    def _build_description(self, color: str, material: str, style: str, category: str, product_name: str, rng: random.Random, garment: str = '') -> str:
+        item_word = (garment or category).replace('_', ' ')
+        templates_eng = [f'{product_name} crafted from high-quality {material}. Perfect for {style} occasions.', f'Made of premium {material} in {color}, this {item_word} offers {style} comfort and style.', f'A {style} {item_word} in {color} {material}. Ideal for everyday wear.', f'High-quality {color} {item_word} made of {material}. {style} design for versatile use.']
         desc_eng = rng.choice(templates_eng)
-        vi_cat = _VIETNAMESE_CATEGORY.get(category, 'Sản phẩm')
+        vi_cat = CATEGORIES.garment_label(garment) if garment else _VIETNAMESE_CATEGORY.get(category, 'Sản phẩm')
         vi_color = _VIETNAMESE_COLOR.get(color, color)
         vi_material = _VIETNAMESE_MATERIAL.get(material, material)
         vi_style = _VIETNAMESE_STYLE.get(style, style)
@@ -365,13 +537,17 @@ class MetadataGenerator:
         style = str(out.get('style', '')).strip().lower()
         if style not in CATEGORIES.STYLES:
             style = self._pick_style(rng, category)
+        garment = CATEGORIES.normalize_garment(out.get('garment_type', ''), category)
+        if not garment or garment == 'other':
+            garment = category
         product_name = str(out.get('product_name', '')).strip()
         if not product_name:
-            product_name = self._build_product_name(color, material, style, category, rng)
+            product_name = self._build_product_name(color, material, style, category, rng, garment)
         description = str(out.get('description', '')).strip()
         if not description or ' - ' not in description:
-            description = self._build_description(color, material, style, category, product_name, rng)
+            description = self._build_description(color, material, style, category, product_name, rng, garment)
         out['category'] = category
+        out['garment_type'] = garment
         out['color'] = color
         out['material'] = material
         out['style'] = style
@@ -386,8 +562,14 @@ class MetadataGenerator:
         cl = str(row.get('color', '')).strip()
         mt = str(row.get('material', '')).strip()
         st = str(row.get('style', '')).strip()
-        attr = ' '.join((x for x in [cl, mt, st] if x)).strip()
-        return f'{pn} [SEP] {ds} [SEP] {attr}'
+        gt = str(row.get('garment_type', '')).strip().replace('_', ' ')
+        attr = ' '.join((x for x in [cl, mt, st, gt] if x)).strip()
+        vi_label = CATEGORIES.garment_label(row.get('garment_type', '')) if row.get('garment_type') else ''
+        return f'{pn} [SEP] {ds} [SEP] {attr} [SEP] {vi_label}'.strip()
+
+    @staticmethod
+    def build_corpus_list(rows: List[Dict[str, Any]]) -> List[str]:
+        return [MetadataGenerator.build_corpus_text(r) for r in rows]
 
     @staticmethod
     def build_corpus_list(rows: List[Dict[str, Any]]) -> List[str]:
@@ -472,4 +654,4 @@ def is_embedding_stale(manifest_path: Path=PATHS.EMB_MANIFEST, metadata_csv_path
         return stored_fp != current_fp
     except Exception:
         return True
-__all__ = ['DatasetLoader', 'MetadataGenerator', 'sanitize_images', 'save_metadata', 'compute_dataset_fingerprint', 'is_embedding_stale', 'filter_fashion_only', 'REQUIRED_COLUMNS', 'IMAGE_EXTENSIONS']
+__all__ = ['DatasetLoader', 'MetadataGenerator', 'GarmentClassifier', 'sanitize_images', 'save_metadata', 'compute_dataset_fingerprint', 'is_embedding_stale', 'filter_fashion_only', 'REQUIRED_COLUMNS', 'IMAGE_EXTENSIONS']

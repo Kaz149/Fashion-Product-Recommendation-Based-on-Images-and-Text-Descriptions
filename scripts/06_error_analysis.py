@@ -11,7 +11,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 import _bootstrap_env
 import numpy as np
 import pandas as pd
-from config import PATHS, IMAGE_MODELS, TEXT_MODELS, RETRIEVAL, CATEGORIES, EVALUATION, ERROR_ANALYSIS, DEVICE
+from config import PATHS, EVALUATION, ERROR_ANALYSIS
 REPORTS_ERROR_CASES_DIR = PATHS.REPORTS_DIR / 'error_cases'
 REPORTS_ERROR_ANALYSIS_MD = PATHS.ERROR_ANALYSIS_MD
 
@@ -299,7 +299,7 @@ def _generate_case_notes(failure_type: str, qrow: pd.Series, ap_10: Dict[str, fl
     ap_c = ap_10.get('clip_0.5', 0.0)
     ap_s = ap_10.get('effnet', 0.0)
     notes.append(f'Số relevant thực tế: {relevant_count} item')
-    notes.append(f'AP@10 - scratch: {ap_s:.3f}, resnet: {ap_res:.3f}, sbert: {ap_sb:.3f}, clip(0.5): {ap_c:.3f}')
+    notes.append(f'AP@10 - effnet: {ap_s:.3f}, resnet: {ap_res:.3f}, sbert: {ap_sb:.3f}, clip(0.5): {ap_c:.3f}')
     if failure_type == 'GROUND_TRUTH_FLAW':
         notes.append('GT FLAW: Tập relevant quá hẹp/quá rộng hoặc bỏ sót item match thuộc tính')
     elif failure_type == 'TEXT_METADATA_FAILURE':
@@ -364,7 +364,7 @@ def step4_generate_error_figures(error_cases: List[Dict[str, Any]]) -> int:
             ax_txt.set_xticks([])
             ax_txt.set_yticks([])
             ap_map = case['ap_scores_per_method']
-            summary_lines = [f'PHÂN LOẠI: {ft}', '', f"AP@10 scratch  : {ap_map.get('effnet', 0):.3f}", f"AP@10 resnet   : {ap_map.get('resnet', 0):.3f}", f"AP@10 sbert    : {ap_map.get('sbert', 0):.3f}", f"AP@10 clip 0.5 : {ap_map.get('clip_0.5', 0):.3f}", '', f"Best alpha : {case['best_alpha']}", f"ΔAP alpha  : {case['delta_alpha_ap']:+.3f}", '', f"Số relevant: {len(case['relevant_ids_full'])}", '', f"Màu query  : {case['query_color']}", f"Chất liệu  : {case['query_material']}", f"Phong cách : {case['query_style']}"]
+            summary_lines = [f'PHÂN LOẠI: {ft}', '', f"AP@10 effnet  : {ap_map.get('effnet', 0):.3f}", f"AP@10 resnet   : {ap_map.get('resnet', 0):.3f}", f"AP@10 sbert    : {ap_map.get('sbert', 0):.3f}", f"AP@10 clip 0.5 : {ap_map.get('clip_0.5', 0):.3f}", '', f"Best alpha : {case['best_alpha']}", f"ΔAP alpha  : {case['delta_alpha_ap']:+.3f}", '', f"Số relevant: {len(case['relevant_ids_full'])}", '', f"Màu query  : {case['query_color']}", f"Chất liệu  : {case['query_material']}", f"Phong cách : {case['query_style']}"]
             text_content = '\n'.join(summary_lines)
             ax_txt.text(0.02, 0.98, text_content, ha='left', va='top', fontsize=7.5, linespacing=1.35, family='monospace', transform=ax_txt.transAxes)
             sbert_ranking = case['ranking'].get('sbert', [])

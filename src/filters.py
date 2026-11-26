@@ -5,9 +5,10 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 import numpy as np
 import pandas as pd
 
-FACET_COLUMNS: tuple = ('category', 'color', 'material', 'style', 'gender')
+FACET_COLUMNS: tuple = ('category', 'garment_type', 'color', 'material', 'style', 'gender')
 FACET_LABELS: Dict[str, str] = {
     'category': 'Danh mục',
+    'garment_type': 'Loại quần áo',
     'color': 'Màu sắc',
     'material': 'Chất liệu',
     'style': 'Phong cách',
@@ -91,8 +92,13 @@ def facet_options(counts: Dict[str, List[tuple]], column: str, selected: Sequenc
 
 def filter_summary(filters: Optional[Mapping[str, Any]]) -> List[str]:
     active = active_filters(filters)
-    return [
-        f'{FACET_LABELS.get(column, column)}: {value}'
-        for column, values in active.items()
-        for value in values
-    ]
+    out: List[str] = []
+    for column, values in active.items():
+        label = FACET_LABELS.get(column, column)
+        for value in values:
+            shown = value
+            if column == 'garment_type':
+                from config import CATEGORIES
+                shown = CATEGORIES.garment_label(value)
+            out.append(f'{label}: {shown}')
+    return out
