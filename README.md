@@ -8,37 +8,39 @@ Repo này là bản hợp nhất: giao diện cửa hàng (FashionFinder) + toà
 
 ```
 project-root/
-├── app.py                      # Streamlit storefront (Khám phá / Tủ đồ / Phối đồ / Benchmark)
-├── config.py                   # PATHS, model config, ngưỡng retrieval/evaluation
-├── run_all.bat                 # 1-click: venv + pip + tải weights + rebuild pipeline + streamlit
-├── _bootstrap_env.py           # Nạp .venv / sys.path cho mọi script
+├── data/                       # raw / processed / embeddings / results / user_state
+├── models/                     # TF-IDF vectorizer, checkpoint
+├── scripts/
+│   ├── download_weights.py          # Tải & cache SBERT + CLIP (chạy 1 lần, cần mạng)
+│   ├── 01_prepare_dataset.py        # Chuẩn hoá dataset -> metadata.csv + ảnh 224x224
+│   ├── 02_extract_all_embeddings.py # Trích xuất 7 loại embedding
+│   ├── 03_build_embedding_manifest.py
+│   ├── 04_build_ground_truth.py
+│   ├── 05_evaluate_all.py           # metrics.csv + biểu đồ PNG
+│   ├── 06_error_analysis.py         # error_analysis.md + error_cases/*.png
+│   ├── 07_tune_alpha.py             # Calibrates similarity scores.
+│   ├── 08_calibrate_match.py        # Finds the best text/image weight.
+│   ├── rebuild_all.py               # Chạy toàn bộ pipeline 
+│   └── rebuild_tfidf.py             # Chỉ dựng lại TF-IDF (giữ nguyên embedding khác, có backup)
 ├── src/
-│   ├── dataset_adaptor.py      # DatasetLoader (format A/B/C) + MetadataGenerator song ngữ
+│   ├── calibration.py          # Tính toán match scores
+│   ├── catalog.py              # Xử lý và tìm kiếm products 
+│   ├── dataset_adaptor.py      # DatasetLoader + MetadataGenerator song ngữ + GarmentClassifier 
 │   ├── image_embedder.py       # ResNet50 / EfficientNet-B0 / CLIP image
 │   ├── text_embedder.py        # TF-IDF / SBERT / CLIP text
-│   ├── retrieval.py            # Retriever: image / text / multimodal / outfit_match (+ filters)
+│   ├── retrieval.py            # Retriever: image / text / multimodal / outfit_match + filters
 │   ├── catalog.py              # Catalog: sản phẩm, facet, trang chi tiết, complete_the_look
 │   ├── filters.py              # Facet mask dùng chung cho UI và retrieval
 │   ├── metrics.py              # P@k / R@k / AP / mAP / F1 + evaluate_method()
 │   ├── pagination.py           # Chia trang kết quả
 │   ├── user_store.py           # Tủ đồ + lịch sử tìm kiếm theo phiên
 │   ├── ui_utils.py             # Widget Streamlit dùng chung
-│   ├── services/app_services.py# Truy vấn + session state (tách khỏi view)
-│   └── views/                  # View Khám phá / thanh tìm kiếm
-├── scripts/
-│   ├── download_weights.py         # Tải & cache SBERT + CLIP (chạy 1 lần, cần mạng)
-│   ├── 01_prepare_dataset.py       # Chuẩn hoá dataset -> metadata.csv + ảnh 224x224
-│   ├── 02_extract_all_embeddings.py# Trích xuất 7 loại embedding
-│   ├── 03_build_embedding_manifest.py
-│   ├── 04_build_ground_truth.py
-│   ├── 05_evaluate_all.py          # metrics.csv + biểu đồ PNG
-│   ├── 06_error_analysis.py        # error_analysis.md + error_cases/*.png
-│   ├── rebuild_all.py              # Chạy toàn bộ pipeline (--only-steps)
-│   └── rebuild_tfidf.py            # Chỉ dựng lại TF-IDF (giữ nguyên embedding khác, có backup)
-├── tests/                      # pytest: retrieval, product layer, smoke
-├── data/                       # raw / processed / embeddings / results / user_state
-├── models/                     # TF-IDF vectorizer, checkpoint
-└── reports/                    # metrics.csv, error_analysis.md, figures/, error_cases/
+│   ├── user_store.py           # Stores user data and preferences.
+├── _bootstrap_env.py           # Nạp .venv / sys.path cho mọi script
+├── app.py                      # Streamlit storefront (Khám phá / Tủ đồ / Phối đồ / Benchmark)
+├── config.py                   # PATHS, model config, ngưỡng retrieval/evaluation
+├── requirement.txt             # requirements for this project
+├── run_all.bat                 # 1-click: venv + pip + tải weights + rebuild pipeline + streamlit
 ```
 
 ## Demo
@@ -112,20 +114,6 @@ python -c "from sentence_transformers import SentenceTransformer as S; S('paraph
 python -c "import open_clip; open_clip.create_model_and_transforms('ViT-B-32', pretrained='laion2b_s34b_b79k'); print('clip ok')"
 ```
 
-**macOS / Linux:**
-
-```bash
-export HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=0
-python scripts/download_weights.py
-```
-
-Hoặc chạy từng lệnh thủ công:
-
-```bash
-export HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=0
-python -c "from sentence_transformers import SentenceTransformer as S; S('paraphrase-multilingual-MiniLM-L12-v2'); print('sbert ok')"
-python -c "import open_clip; open_clip.create_model_and_transforms('ViT-B-32', pretrained='laion2b_s34b_b79k'); print('clip ok')"
-```
 
 Chi tiết tải: SBERT `paraphrase-multilingual-MiniLM-L12-v2` (~470 MB), CLIP
 `ViT-B-32 laion2b_s34b_b79k` (~600 MB), ResNet50 / EfficientNet-B0 (~100 MB) qua `torchvision`.
@@ -187,20 +175,6 @@ streamlit run app.py
 
 Script `download_weights.py` tự kiểm tra cache và chỉ tải phần còn thiếu. Các cờ:
 `--check` (chỉ báo trạng thái, không tải), `--force` (tải lại dù đã cache).
-
-## Giao diện
-
-- **Khám phá**: tìm bằng văn bản, ảnh, hoặc cả hai (alpha điều chỉnh trọng số), lọc theo danh mục / màu / chất liệu / phong cách, sắp xếp, gợi ý query, chọn **ảnh mẫu** trong danh mục, hiển thị tự sửa query và màu gần giống.
-- **Tủ đồ**: lưu sản phẩm, sao lưu / khôi phục JSON, lưu set đồ.
-- **Phối đồ**: gợi ý ton-sur-ton hoặc tương phản cho từng danh mục, lưu thành set.
-- **Benchmark** (bật *Chế độ quản trị*): so sánh CLIP Image / ResNet50 / EfficientNet-B0 / SBERT / CLIP Hybrid trên cùng input, bảng `metrics.csv`, biểu đồ Recall@K, `error_analysis.md` và ảnh các case lỗi.
-- **Chế độ quản trị**: `Rebuild` (toàn bộ pipeline) và `Rebuild TF-IDF` (chỉ TF-IDF).
-
-## Tests
-
-```bash
-python -m pytest tests -q
-```
 
 ## Ghi chú
 
