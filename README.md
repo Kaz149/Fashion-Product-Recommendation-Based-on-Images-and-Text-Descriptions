@@ -22,8 +22,8 @@ pip install -r requirements.txt
 
 ## 2. Prepare data + embeddings 
 python scripts/01_prepare_dataset.py 
-python scripts/02_extract_all_embeddings.py
-python scripts/03_build_embedding_manifest.py
+python scripts/03_extract_all_embeddings.py
+python scripts/04_build_embedding_manifest.py
 
 ## 3. Launch the web app
 streamlit run app.py

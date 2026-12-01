@@ -1,9 +1,11 @@
 import os, pickle, warnings
+import hashlib
 from pathlib import Path, PureWindowsPath
 from typing import Literal, Any, Optional, Dict, List, Tuple
 import numpy as np
 import pandas as pd
 from sklearn.neighbors import NearestNeighbors
+from PIL import Image
 from config import PATHS, IMAGE_MODELS, TEXT_MODELS, RETRIEVAL, CATEGORIES, DEVICE, CLIP as CLIP_CFG
 from src.dataset_adaptor import is_embedding_stale
 from src.image_embedder import get_image_embedder
@@ -46,94 +48,42 @@ _COLOR_SIMILAR: dict[str, tuple[str, ...]] = {
 }
 
 def _autocorrect_query(text: str) -> tuple[str, list[str]]:
-    import difflib
-    vocab: dict[str, str] = {}
-    for w in list(_COLORS_EN) + list(_STYLES_EN) + list(_MATERIALS_EN):
-        vocab[w] = w
-    for alias, canon in {'grey': 'gray', 'tshirt': 'shirt', 't-shirt': 'shirt', 'tee': 'shirt', 'pant': 'trouser', 'pants': 'trouser', 'jeans': 'trouser', 'sneaker': 'shoes', 'sneakers': 'shoes', 'handbag': 'bag', 'gown': 'dress', 'skirt': 'dress'}.items():
-        vocab[alias] = canon
-    for cat in ('shirt', 'trouser', 'dress', 'shoes', 'bag', 'watch', 'underwear'):
-        vocab[cat] = cat
-    vocab['ao'] = '\u00e1o'
-    # Vietnamese support: map every VN phrase (accented + unaccented) to its
-    # canonical EN token (first word of the _VN2EN expansion, e.g. 'ao so mi'->'shirt').
-    for vn, en in _VN2EN.items():
-        canon = en.split()[0]
-        vocab[vn] = canon
-        un = _strip_accents(vn)
-        if un not in vocab:
-            vocab[un] = canon
-    fixed: list[str] = []
-    # Pass 1: multi-word VN phrases (longest first) so 'xanh duong' is fixed as
-    # a unit instead of two separate tokens.
-    work = f' {text} '
-    for phrase in sorted([k for k in vocab if ' ' in k], key=len, reverse=True):
-        import re as _re
-        pat = _re.compile(r'(?i)(?<![\w\u00c0-\u1ef9])' + _re.escape(phrase) + r'(?![\w\u00c0-\u1ef9])')
-        if pat.search(work):
-            work = pat.sub(f' {vocab[phrase]} ', work)
-    # Pass 2: token-level fuzzy match (typos like 'trang'/'while'/'cototn').
-    out: list[str] = []
-    for tok in work.split():
-        low = tok.lower().strip('.,!?;:')
-        if not low or len(low) < 2:
-            out.append(tok)
-            continue
-        if len(low) == 2 and low not in ('ao',):
-            out.append(tok)
-            continue
-        if low in vocab and vocab[low] != low:
-            if low not in ('ao',) or True:
-                fixed.append(f'{tok}->{vocab[low]}')
-            out.append(vocab[low])
-            continue
-        best = difflib.get_close_matches(low, vocab.keys(), n=1, cutoff=0.8)
-        un_low = _strip_accents(low)
-        if not best and un_low != low:
-            best = difflib.get_close_matches(un_low, vocab.keys(), n=1, cutoff=0.8)
-        if best:
-            canon = vocab[best[0]]
-            if canon != low:
-                fixed.append(f'{tok}->{canon}')
-            out.append(canon if tok == low else canon.capitalize() if tok[:1].isupper() else canon)
-        else:
-            out.append(tok)
-    # Display: if the query is Vietnamese, render corrections back in proper
-    # Vietnamese (with diacritics) instead of English tokens.
-    _EN2VN_DISPLAY = {'white': 'tr\u1eafng', 'black': '\u0111en', 'red': '\u0111\u1ecf',
-        'blue': 'xanh d\u01b0\u01a1ng', 'navy': 'xanh navy', 'green': 'xanh l\u00e1',
-        'yellow': 'v\u00e0ng', 'pink': 'h\u1ed3ng', 'brown': 'n\u00e2u', 'beige': 'kem',
-        'gray': 'x\u00e1m', 'olive': '\u00f4 liu', 'purple': 't\u00edm', 'orange': 'cam',
-        'cream': 'kem', 'khaki': 'kaki', 'maroon': '\u0111\u1ecf \u0111\u1eadm',
-        'teal': 'xanh ng\u1ecdc', 'cyan': 'xanh cyan', 'mustard': 'v\u00e0ng m\u00f9 t\u1ea1t',
-        'coral': 'san h\u00f4', 'lavender': 't\u00edm nh\u1ea1t', 'silver': 'b\u1ea1c',
-        'charcoal': 'x\u00e1m \u0111en', 'gold': 'v\u00e0ng \u0111\u1ed3ng', 'mint': 'xanh b\u1ea1c h\u00e0',
-        'shirt': '\u00e1o s\u01a1 mi', 'trouser': 'qu\u1ea7n', 'dress': 'v\u00e1y',
-        'shoes': 'gi\u00e0y', 'bag': 't\u00fai x\u00e1ch', 'watch': '\u0111\u1ed3ng h\u1ed3',
-        'underwear': '\u0111\u1ed3 l\u00f3t', 'cotton': 'cotton', 'polyester': 'polyester',
-        'leather': 'da', 'denim': 'jean', 'linen': 'linen', 'canvas': 'canvas',
-        'silk': 'l\u1ee5a', 'wool': 'len', 'suede': 'da l\u1ed9n', 'nylon': 'nylon',
-        'rubber': 'cao su', 'satin': 'satin', 'casual': 'd\u1ea1o ph\u1ed1',
-        'formal': 'c\u00f4ng s\u1edf', 'sporty': 'th\u1ec3 thao', 'office': 'v\u0103n ph\u00f2ng',
-        'vintage': 'vintage', 'minimalist': 't\u1ed1i gi\u1ea3n', 'streetwear': 'streetwear',
-        'elegant': 'thanh l\u1ecbch', 'classic': 'c\u1ed5 \u0111i\u1ec3n', 'modern': 'hi\u1ec7n \u0111\u1ea1i',
-        'ao': '\u00e1o', 'men': 'nam', 'women': 'n\u1eef', 'kids': 'tr\u1ebb em'}
-    _VN_PHRASE_FIX = {'cong so': 'c\u00f4ng s\u1edf', 'van phong': 'v\u0103n ph\u00f2ng',
-        'the thao': 'th\u1ec3 thao', 'du tiec': 'd\u1ef1 ti\u1ec7c', 'dao pho': 'd\u1ea1o ph\u1ed1'}
-    corrected_en = ' '.join(out)
-    probe = f' {text.lower()} '
-    is_vn = any(vn in _strip_accents(probe) for vn in _VN_PHRASE_FIX) or any(
-        _strip_accents(vn) in _strip_accents(probe) for vn in _VN2EN) or any(
-        ord(c) > 127 for c in text)
-    if is_vn:
-        disp = [ _EN2VN_DISPLAY.get(w.lower(), w) for w in corrected_en.split()]
-        s = ' '.join(disp)
-        for k, v in _VN_PHRASE_FIX.items():
-            import re as _re2
-            s = _re2.sub(r'(?i)\b' + _re2.escape(k) + r'\b', v, s)
-            s = _re2.sub(r'(?i)\b' + _re2.escape(_strip_accents(v)) + r'\b', v, s)
-        return (s, fixed)
-    return (' '.join(out), fixed)
+    """Normalize known spellings; never guess an attribute from an arbitrary word."""
+    import re
+
+    # Keep subtype words (shorts, jeans, sneakers, handbags, t-shirt, etc.)
+    # so encoding and the displayed query retain their original meaning.
+    # Remaining aliases preserve the category vocabulary without fuzzy
+    # substitutions such as floral -> formal or short -> shirt.
+    replacements = {
+        'grey': 'gray',
+        'shirts': 'shirt',
+        'pant': 'trouser', 'pants': 'trouser', 'trousers': 'trouser',
+        'shoe': 'shoes',
+        'bags': 'bag',
+        'dresses': 'dress', 'watches': 'watch',
+        'sport': 'sporty', 'sports': 'sporty',
+        # A small reviewed list of typing mistakes, not a similarity threshold.
+        'cototn': 'cotton', 'coton': 'cotton',
+        'whiet': 'white', 'whitte': 'white', 'blakc': 'black',
+        'bule': 'blue', 'polyster': 'polyester', 'lether': 'leather',
+        'shrit': 'shirt', 'shirtt': 'shirt',
+    }
+    pattern = re.compile(
+        r'(?<!\w)(?:' + '|'.join(re.escape(k) for k in
+                                  sorted(replacements, key=len, reverse=True))
+        + r')(?!\w)', re.IGNORECASE)
+    fixes: list[str] = []
+
+    def replace(match):
+        original = match.group(0)
+        corrected = replacements[original.lower()]
+        note = f'{original}->{corrected}'
+        if note not in fixes:
+            fixes.append(note)
+        return corrected
+
+    return pattern.sub(replace, text), fixes
 
 
 _VN_COLOR_FIRST = ('xanh lá', 'xanh la', 'xanh dương', 'xanh duong', 'xanh navy', 'xanh đen', 'xanh den', 'xanh rêu', 'xanh reu', 'o liu')
@@ -141,36 +91,231 @@ _CAT_WORDS = {'shirt': ('thun', 'sơ mi', 'so mi', 'somi', 'áo', 'ao', 'shirt',
 _GENDER_WORDS = {'men': ('nam', 'men', 'male', 'man', 'ông'), 'women': ('nữ', 'nu', 'women', 'female', 'woman', 'bà'), 'kids': ('trẻ em', 'tre em', 'kid', 'kids', 'child')}
 
 def _expand_vn_query(text: str) -> str:
-    low = f' {text.lower()} '
-    low_un = f' {_strip_accents(text.lower())} '
-    extra = [en for vn, en in _VN2EN.items() if vn in low or _strip_accents(vn) in low_un]
+    """Expand Vietnamese phrases without translating isolated English words."""
+    import re
+
+    translations = dict(_VN2EN)
+    translations.update({
+        'thể thao': 'sporty', 'the thao': 'sporty',
+        'công sở': 'formal office', 'cong so': 'formal office',
+        'văn phòng': 'office', 'van phong': 'office',
+        'dạo phố': 'casual', 'dao pho': 'casual',
+        'thanh lịch': 'elegant', 'thanh lich': 'elegant',
+        'cổ điển': 'classic', 'co dien': 'classic',
+        'tối giản': 'minimalist', 'toi gian': 'minimalist',
+        'da lộn': 'suede', 'da lon': 'suede',
+        'xanh đen': 'navy', 'xanh den': 'navy',
+        'ô liu': 'olive', 'o liu': 'olive',
+    })
+
+    def phrase_pattern(phrases):
+        return re.compile(
+            r'(?<!\w)(?:' + '|'.join(
+                re.escape(k).replace(r'\ ', r'\s+')
+                for k in sorted(phrases, key=len, reverse=True))
+            + r')(?!\w)', re.IGNORECASE)
+
+    # Short unaccented words can also occur in English product names:
+    # "Tea Kwon Do" must not add "red". Expand these only in a Vietnamese
+    # context, or when the entire query is that one word.
+    ambiguous = {'do', 'be', 'cam', 'da', 'nam', 'nu'}
+    vi_cues = (
+        'áo', 'ao', 'quần', 'quan', 'váy', 'vay', 'đầm', 'dam',
+        'giày', 'giay', 'túi', 'tui', 'xách', 'xach', 'màu', 'mau',
+        'sơ mi', 'so mi', 'đồng hồ', 'dong ho', 'đồ lót', 'do lot',
+        'đỏ', 'đen', 'den', 'trắng', 'trang', 'xanh', 'vàng', 'vang',
+        'nâu', 'nau', 'hồng', 'hong', 'tím', 'tim', 'xám', 'xam',
+        'nữ', 'thể thao', 'the thao', 'công sở', 'cong so',
+        'văn phòng', 'van phong', 'dạo phố', 'dao pho',
+    )
+    has_vi_context = phrase_pattern(vi_cues).search(text) is not None
+    whole_query = text.strip().lower()
+    extra = []
+    for match in phrase_pattern(translations).finditer(text):
+        key = ' '.join(match.group(0).lower().split())
+        if key in ambiguous and not has_vi_context and whole_query != key:
+            continue
+        expansion = translations[key]
+        if expansion not in extra:
+            extra.append(expansion)
     return text + ' ' + ' '.join(extra) if extra else text
 
 def parse_query_attrs(text: str):
-    low = f' {text.lower()} '
-    low_un = f' {_strip_accents(text.lower())} '
-    color = next((c for c in _COLORS_EN if f' {c} ' in low), None)
-    if color == 'grey':
-        color = 'gray'
-    if color is None:
-        for vn, en in _VN2EN.items():
-            if en not in _COLORS_EN + ('gray',):
+    """Read explicit catalog fields first, then whole attribute phrases."""
+    import re
+
+    expanded = _expand_vn_query(text).lower()
+
+    def contains(phrase, source=expanded):
+        pattern = re.escape(phrase).replace(r'\ ', r'\s+')
+        return re.search(r'(?<!\w)' + pattern + r'(?!\w)', source) is not None
+
+    def explicit_field(label):
+        label_pattern = re.escape(label).replace(r'\ ', r'\s+')
+        match = re.search(r'(?<!\w)' + label_pattern + r'\s*:\s*([^.;|\n]+)',
+                          text, re.IGNORECASE)
+        return match.group(1).strip().lower() if match else None
+
+    def read_color(source):
+        # Include colors already present in the catalog, without changing CSVs.
+        colors = _COLORS_EN + ('steel', 'copper', 'magenta', 'multi', 'tan')
+        aliases = {c: ('gray' if c == 'grey' else c) for c in colors}
+        aliases.update({'navy blue': 'navy', 'olive green': 'olive'})
+        pattern = re.compile(
+            r'(?<!\w)(?:' + '|'.join(
+                re.escape(k).replace(r'\ ', r'[\s-]+')
+                for k in sorted(aliases, key=len, reverse=True))
+            + r')(?!\w)', re.IGNORECASE)
+        found = {aliases[re.sub(r'[\s-]+', ' ', m.group(0).lower())]
+                 for m in pattern.finditer(source)}
+        # Longest phrases consume their component words: navy blue is navy.
+        # Preserve the previous preference for genuinely separate color words.
+        return next((c for c in colors if c in found), None)
+
+    field_color = explicit_field('color')
+    if field_color is None:
+        field_color = explicit_field('colour')
+    color = read_color(field_color if field_color is not None else expanded)
+
+    category_words = {category: tuple(words) for category, words in _CAT_WORDS.items()}
+    extra_words = {
+        'shirt': ('shirts', 'tshirt', 'tshirts', 't-shirts', 'tees',
+                  'top', 'tops', 'tunic', 'tunics', 'jacket', 'jackets',
+                  'sweater', 'sweaters', 'sweatshirt', 'sweatshirts',
+                  'hoodie', 'hoodies', 'polo', 'blouses'),
+        'trouser': ('trousers', 'jeans', 'shorts', 'capri', 'capris'),
+        'dress': ('dresses', 'skirts', 'gowns'),
+        'shoes': ('sneakers', 'boots', 'sandals', 'heel', 'heels',
+                  'flat', 'flats', 'flip flop', 'flip flops',
+                  'flip-flop', 'flip-flops', 'loafer', 'loafers'),
+        'bag': ('bags', 'handbags', 'backpacks', 'totes'),
+        'watch': ('watches',),
+    }
+    for category, words in extra_words.items():
+        category_words[category] = category_words.get(category, ()) + words
+    # Use the explicit article type when supplied, so words in the product
+    # name do not override it. Otherwise read only original, unexpanded words.
+    field_type = explicit_field('article type')
+    raw = field_type if field_type is not None else text.lower()
+    # "top 5 shoes" asks for a result count, not a top/shirt.
+    if field_type is None:
+        raw = re.sub(r'\btop\s*[- ]?\s*\d+\b', '', raw)
+    fabric_words = {'denim', 'jean', 'thun'}
+    named = [c for c, words in category_words.items()
+             if any(contains(w, raw) for w in words if w not in fabric_words)]
+    category = named[0] if len(named) == 1 else None
+    style = next((s for s in _STYLES_EN if contains(s)), None)
+    material = next((m for m in _MATERIALS_EN if contains(m)), None)
+    gender = next((g for g, words in _GENDER_WORDS.items()
+                   if any(contains(w) for w in words)), None)
+    return color, category, gender, style, material
+
+def _article_type_key(value) -> str:
+    """Normalize catalog type labels and Vietnamese query phrases."""
+    import re
+    text = _strip_accents(str(value)).lower().replace('đ', 'd')
+    return re.sub(r'[\s_-]+', ' ', text).strip()
+
+
+def _parse_query_article_type(text: str):
+    """Return one explicit subtype and its broad category, or (None, None)."""
+    import re
+
+    # These are source labels from styles.csv, not labels inferred from images.
+    groups = {
+        'shirt': ('Shirts', 'Tshirts', 'Tops', 'Tunics', 'Jackets',
+                  'Sweaters', 'Sweatshirts'),
+        'trouser': ('Trousers', 'Jeans', 'Shorts', 'Track Pants', 'Capris'),
+        'shoes': ('Sports Shoes', 'Casual Shoes', 'Formal Shoes', 'Sandals',
+                  'Sports Sandals', 'Flip Flops', 'Heels', 'Flats'),
+        'bag': ('Handbags', 'Backpacks'),
+        'dress': ('Dresses', 'Skirts'),
+        'watch': ('Watches',),
+        'other': ('Caps', 'Free Gifts', 'Tracksuits'),
+    }
+    catalog = {_article_type_key(label): (label, category)
+               for category, labels in groups.items() for label in labels}
+    field = re.search(r'(?<!\w)article[\s_]+type\s*:\s*([^.;|\n]+)',
+                      text, re.IGNORECASE)
+    if field:
+        # An unknown explicit label must not be replaced by a guess from a name.
+        return catalog.get(_article_type_key(field.group(1)), (None, None))
+
+    aliases = {
+        'Sports Shoes': ('sports shoes', 'sports shoe', 'sport shoes',
+                         'sport shoe', 'sporty shoes', 'running shoes',
+                         'running shoe', 'training shoes', 'training shoe',
+                         'sneaker', 'sneakers', 'giay the thao', 'giay chay bo'),
+        'Casual Shoes': ('casual shoes', 'casual shoe'),
+        'Formal Shoes': ('formal shoes', 'formal shoe', 'dress shoes',
+                         'dress shoe', 'giay tay', 'giay cong so'),
+        'Sports Sandals': ('sports sandals', 'sports sandal', 'sport sandals',
+                           'dep the thao', 'sandal the thao'),
+        'Sandals': ('sandals', 'sandal', 'xang dan'),
+        'Flip Flops': ('flip flops', 'flip flop', 'flipflops', 'flipflop',
+                       'dep tong', 'dep xo ngon'),
+        'Heels': ('heels', 'heel', 'high heels', 'high heel', 'giay cao got'),
+        'Flats': ('flats', 'ballet flats', 'giay bet', 'giay bup be'),
+        'Backpacks': ('backpack', 'backpacks', 'ba lo', 'balo'),
+        'Handbags': ('handbag', 'handbags', 'tote', 'totes', 'tui xach'),
+        'Shorts': ('shorts', 'short pants', 'quan short', 'quan shorts',
+                   'quan ngan', 'quan dui'),
+        'Jeans': ('jeans', 'quan jean', 'quan jeans', 'quan bo'),
+        'Track Pants': ('track pants', 'track pant', 'joggers', 'jogger',
+                        'quan the thao'),
+        'Trousers': ('formal trousers', 'formal pants', 'quan tay', 'quan au'),
+        'Capris': ('capris', 'capri'),
+        'Tshirts': ('tshirts', 'tshirt', 't shirts', 't shirt', 'tee', 'tees',
+                    'ao thun', 'ao phong'),
+        # Plain "shirt", "pants", "shoes", "bag", "áo", "quần", etc.
+        # remain broad requests. A fabric word alone is not an article type.
+        'Shirts': ('dress shirt', 'dress shirts', 'formal shirt', 'formal shirts',
+                   'button down shirt', 'button down shirts',
+                   'button up shirt', 'button up shirts', 'ao so mi', 'so mi', 'somi'),
+        'Tops': ('top', 'tops'),
+        'Tunics': ('tunic', 'tunics'),
+        'Jackets': ('jacket', 'jackets', 'ao khoac'),
+        'Sweaters': ('sweater', 'sweaters', 'ao len'),
+        'Sweatshirts': ('sweatshirt', 'sweatshirts'),
+        'Dresses': ('dress', 'dresses', 'gown', 'gowns', 'dam', 'ao dam'),
+        'Skirts': ('skirt', 'skirts', 'chan vay'),
+        'Watches': ('watch', 'watches', 'dong ho'),
+        'Caps': ('cap', 'caps', 'mu luoi trai', 'non luoi trai'),
+        'Tracksuits': ('tracksuit', 'tracksuits', 'bo the thao'),
+    }
+    phrase_to_type = {phrase: label for label, phrases in aliases.items()
+                      for phrase in phrases}
+    raw = _article_type_key(text)
+    raw = re.sub(r'\btop\s*\d+\b', '', raw)
+    if re.search(r'\b(?:not|without|except|khong|tru)\b', raw):
+        return None, None
+    pattern = re.compile(
+        r'(?<!\w)(?:' + '|'.join(re.escape(p).replace(r'\ ', r'\s+')
+                                  for p in sorted(phrase_to_type, key=len, reverse=True))
+        + r')(?!\w)')
+    # Longest phrases consume nested words: "sports sandals" is not two types,
+    # and "dress shirt" is not a dress. Conflicting types stay unclassified.
+    found = {phrase_to_type[' '.join(match.group(0).split())]
+             for match in pattern.finditer(raw)}
+    if len(found) != 1:
+        return None, None
+    label = found.pop()
+    result = catalog[_article_type_key(label)]
+    # Do not turn a request for several product groups into one subtype.
+    remainder = pattern.sub(' ', raw)
+    for category, words in _CAT_WORDS.items():
+        if category == result[1]:
+            continue
+        extra = {'shirt': ('shirts',), 'trouser': ('trousers',),
+                 'shoes': ('shoes',), 'bag': ('bags',),
+                 'watch': ('watches',)}.get(category, ())
+        for word in (*words, *extra):
+            if word in {'denim', 'jean', 'thun'}:
                 continue
-            if vn in _VN_COLOR_FIRST and vn in low:
-                color = en
-                break
-        if color is None:
-            for vn, en in _VN2EN.items():
-                if en not in _COLORS_EN + ('gray',):
-                    continue
-                if vn in low or _strip_accents(vn) in low_un:
-                    color = en
-                    break
-    cat = next((c for c, words in _CAT_WORDS.items() if any((w in low for w in words))), None)
-    style = next((s for s in _STYLES_EN if f' {s} ' in low), None)
-    material = next((m for m in _MATERIALS_EN if f' {m} ' in low), None)
-    gender = next((g for g, words in _GENDER_WORDS.items() if any((f' {w} ' in low or low.strip() == w for w in words))), None)
-    return (color, cat, gender, style, material)
+            phrase = re.escape(_article_type_key(word)).replace(r'\ ', r'\s+')
+            if re.search(r'(?<!\w)' + phrase + r'(?!\w)', remainder):
+                return None, None
+    return result
 
 def _resolve_catalog_image_path(image_path: str | Path) -> Path:
     """Tim anh danh muc trong thu muc du an hien tai khi chuyen may."""
@@ -200,6 +345,7 @@ class Retriever:
         self._img_embedders_cache: Dict = {}
         self._txt_embedders_cache: Dict = {}
         self._nn_index_cache: Dict[str, NearestNeighbors] = {}
+        self._image_key_cache: Dict = {}
         if not lazy:
             self.load_all()
 
@@ -246,6 +392,47 @@ class Retriever:
             self._lazy_warn_stale()
         return self.embeddings[name]
 
+    def _image_content_key(self, image_path: str | Path) -> str:
+        """Identify identical image pixels, even when product IDs differ."""
+        # An external input can share a filename with a catalog image.
+        # Prefer its actual bytes; relocate only paths that no longer exist.
+        path = Path(image_path)
+        if not path.is_file():
+            path = _resolve_catalog_image_path(image_path)
+        path_key = str(path.resolve())
+        try:
+            stat = path.stat()
+            stamp = (stat.st_mtime_ns, stat.st_size)
+            cached = self._image_key_cache.get(path_key)
+            if cached is not None and cached[:2] == stamp:
+                return cached[2]
+            with Image.open(path) as image:
+                rgb = image.convert('RGB')
+                data = str(rgb.size).encode('ascii') + rgb.tobytes()
+            key = 'pixels:' + hashlib.sha256(data).hexdigest()
+            self._image_key_cache[path_key] = (*stamp, key)
+            return key
+        except (OSError, ValueError):
+            # Keep distinct missing/unreadable paths distinct.
+            return 'path:' + path_key
+
+    def _unique_image_results(self, rows, top_k: int) -> List[Dict[str, Any]]:
+        """Keep the first ranked result per image, then fill the remaining slots."""
+        limit = max(0, int(top_k))
+        if limit == 0:
+            return []
+        results = []
+        seen = set()
+        for row in rows:
+            key = self._image_content_key(row['image_path'])
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append(row)
+            if len(results) == limit:
+                break
+        return results
+
     def _get_or_fit_nn(self, emb_name: str, emb_corpus: np.ndarray) -> NearestNeighbors:
         if emb_name not in self._nn_index_cache:
             nn = NearestNeighbors(n_neighbors=min(RETRIEVAL.DEFAULT_MAX_K, len(emb_corpus)), metric=RETRIEVAL.METRIC, algorithm=RETRIEVAL.ALGORITHM, n_jobs=1)
@@ -270,24 +457,17 @@ class Retriever:
         md = self.load_metadata().iloc[idx]
         return {'index': int(idx), 'id': self.product_ids[idx] if self.product_ids else int(md.get('id', idx)), 'image_path': str(self.image_paths[idx]) if self.image_paths else str(md.image_path), 'product_name': str(md.get('product_name', '')), 'description': str(md.get('description', '')), 'category': str(md.get('category', 'other')), 'color': str(md.get('color', '')), 'material': str(md.get('material', '')), 'style': str(md.get('style', '')), 'similarity': float(max(0.0, min(1.0, sim)))}
 
-    def _lookup_image_index_in_corpus(self, img_path) -> Optional[int]:
-        try:
-            p = Path(img_path).resolve()
-        except Exception:
-            p = str(img_path)
+    def _lookup_image_indices_in_corpus(self, img_path) -> List[int]:
+        """Find the input and any exact-pixel copies, including uploaded files."""
         if self.image_paths is None:
-            return None
-        for i, ip in enumerate(self.image_paths):
-            try:
-                if Path(ip).resolve() == p:
-                    return i
-            except Exception:
-                try:
-                    if str(ip) == str(img_path):
-                        return i
-                except Exception:
-                    pass
-        return None
+            return []
+        query_key = self._image_content_key(img_path)
+        return [i for i, path in enumerate(self.image_paths)
+                if self._image_content_key(path) == query_key]
+
+    def _lookup_image_index_in_corpus(self, img_path) -> Optional[int]:
+        indices = self._lookup_image_indices_in_corpus(img_path)
+        return indices[0] if indices else None
 
     def _lookup_image_embedding_in_corpus(self, img_path, emb_name: str) -> Optional[np.ndarray]:
         idx = self._lookup_image_index_in_corpus(img_path)
@@ -301,8 +481,10 @@ class Retriever:
         name_map = {'resnet': 'resnet50', 'effnet': 'efficientnet_b0', 'clip': 'clip_image'}
         emb_name = name_map[model]
         corpus = self.get_embedding(emb_name)
-        query_idx = self._lookup_image_index_in_corpus(img_path)
-        if len(corpus) <= (1 if query_idx is not None else 0):
+        query_indices = self._lookup_image_indices_in_corpus(img_path)
+        excluded = set(query_indices)
+        query_idx = query_indices[0] if query_indices else None
+        if len(corpus) <= len(excluded):
             return []
         if query_idx is not None:
             qvec = np.asarray(corpus[query_idx], dtype=np.float32).copy()
@@ -312,10 +494,10 @@ class Retriever:
             embedder = self._img_embedders_cache[model]
             qvec = embedder.embed(img_path)
         limit = max(1, min(int(top_k), RETRIEVAL.DEFAULT_MAX_K))
-        # Lay them mot ung vien de van du top-k sau khi loai anh truy van.
-        dists, idxs = self._kneighbors(emb_name, corpus, qvec, limit, extra_neighbors=1 if query_idx is not None else 0)
+        # Fetch replacements for the input and its exact-pixel copies.
+        dists, idxs = self._kneighbors(emb_name, corpus, qvec, limit, extra_neighbors=len(excluded))
         sims = 1.0 - dists
-        results = [self._build_result_row(int(i), float(s)) for i, s in zip(idxs, sims) if int(i) != query_idx]
+        results = [self._build_result_row(int(i), float(s)) for i, s in zip(idxs, sims) if int(i) not in excluded]
         return sorted(results, key=lambda r: r['similarity'], reverse=True)[:limit]
 
     def search_by_text(self, text: str, model: Literal['tfidf', 'sbert', 'clip']=TEXT_MODELS.DEFAULT, top_k: int=RETRIEVAL.DEFAULT_TOP_K) -> List[Dict[str, Any]]:
@@ -335,11 +517,17 @@ class Retriever:
         self.last_query_corrected = corrected_text
         self.last_query_fixes = fixes
         want_color, want_cat, want_gender, want_style, want_material = parse_query_attrs(corrected_text)
+        want_article, article_category = _parse_query_article_type(text)
+        if want_article is not None:
+            want_cat = article_category
         text_for_expand = corrected_text
         if want_gender and want_gender not in _expand_vn_query(text_for_expand).lower():
             text_expanded = _expand_vn_query(text_for_expand) + f' {want_gender}'
         else:
             text_expanded = _expand_vn_query(text_for_expand)
+        # Add the English catalog label for aliases such as "ba lô".
+        if want_article and _article_type_key(want_article) not in _article_type_key(text_expanded):
+            text_expanded += ' ' + want_article
         qvec = embedder.embed(text_expanded)
         corpus = self.get_embedding(emb_name)
         if model == 'tfidf':
@@ -356,11 +544,12 @@ class Retriever:
             idxs = np.arange(len(corpus))
             sims = sims_all
         else:
-            pool_k = min(len(corpus), max(top_k * 10, 200))
-            dists, idxs = self._kneighbors(emb_name, corpus, qvec, pool_k)
+            # Keep enough candidates to fill Top-K after removing duplicate images.
+            dists, idxs = self._kneighbors(emb_name, corpus, qvec, top_k, extra_neighbors=len(corpus))
             sims = 1.0 - dists
         md = self.load_metadata()
         has_gender_col = 'gender' in md.columns
+        want_article_key = _article_type_key(want_article) if want_article else None
         scored = []
         for i, s in zip(idxs, sims):
             boost = 0.0
@@ -393,24 +582,23 @@ class Retriever:
             sty_ok = bool(want_style) and str(row.get('style', '')).lower() == want_style
             mat_ok = bool(want_material) and str(row.get('material', '')).lower() == want_material
             gen_ok = bool(want_gender) and has_gender_col and (str(row.get('gender', '')).lower() == want_gender)
-            return (col_exact, col_fam, cat_ok, sty_ok, mat_ok, gen_ok, t[0])
+            article_ok = bool(want_article_key) and _article_type_key(row.get('article_type', '')) == want_article_key
+            return (cat_ok, article_ok, col_exact, col_fam, sty_ok, mat_ok, gen_ok, t[0])
         if want_cat or want_color or want_style or want_material or (want_gender and has_gender_col):
             scored.sort(key=_key, reverse=True)
-        results = []
-        for b, i, s in scored[:top_k]:
-            r = self._build_result_row(i, s)
-            r['similarity'] = float(max(0.0, min(1.0, s)))
-            results.append(r)
-        return results
+        ranked_rows = (self._build_result_row(i, s) for _, i, s in scored)
+        return self._unique_image_results(ranked_rows, top_k)
 
     def search_multimodal(self, img_path: Optional[str | Path]=None, text: Optional[str]=None, alpha: float=RETRIEVAL.FUSION_ALPHA_DEFAULT, top_k: int=RETRIEVAL.DEFAULT_TOP_K) -> List[Dict[str, Any]]:
         self.load_metadata()
         self.load_index_mapping()
+        query_indices = self._lookup_image_indices_in_corpus(img_path) if img_path is not None else []
+        excluded = set(query_indices)
         components: List[Tuple[float, np.ndarray]] = []
         if img_path is not None:
             w_img = max(0.0, min(1.0, 1.0 - alpha))
             if w_img > 0:
-                v = self._lookup_image_embedding_in_corpus(img_path, 'clip_image')
+                v = np.asarray(self.get_embedding('clip_image')[query_indices[0]], dtype=np.float32).copy() if query_indices else None
                 if v is None:
                     if 'clip' not in self._img_embedders_cache:
                         self._img_embedders_cache['clip'] = get_image_embedder('clip')
@@ -437,12 +625,18 @@ class Retriever:
         if n > 0:
             q = q / n
         corpus = self.get_embedding('clip_image')
-        dists, idxs = self._kneighbors('clip_image', corpus, q, top_k)
+        if len(corpus) <= len(excluded):
+            return []
+        limit = max(1, min(int(top_k), RETRIEVAL.DEFAULT_MAX_K))
+        dists, idxs = self._kneighbors('clip_image', corpus, q, limit, extra_neighbors=len(excluded))
         sims = 1.0 - dists
-        results = [self._build_result_row(int(i), float(s)) for i, s in zip(idxs, sims)]
-        return sorted(results, key=lambda r: r['similarity'], reverse=True)
+        results = [self._build_result_row(int(i), float(s)) for i, s in zip(idxs, sims) if int(i) not in excluded]
+        return sorted(results, key=lambda r: r['similarity'], reverse=True)[:limit]
 
     def outfit_match(self, product_id: Any, target_category: str, top_k: int=RETRIEVAL.DEFAULT_TOP_K) -> List[Dict[str, Any]]:
+        """Suggest complementary items for a compatible audience and style."""
+        import re
+
         self.load_metadata()
         self.load_index_mapping()
         df = self.metadata
@@ -450,56 +644,104 @@ class Retriever:
         if not src_mask.any():
             try:
                 src_mask = df.id == int(product_id)
-            except:
+            except (TypeError, ValueError):
                 pass
         if not src_mask.any():
             raise ValueError(f'product_id {product_id} not found')
         src = df[src_mask].iloc[0]
-        src_cat = CATEGORIES.normalize(src.get('category', 'other'))
-        src_color = str(src.get('color', '')).strip()
-        src_material = str(src.get('material', '')).strip()
-        src_style = str(src.get('style', '')).strip()
-        tgt_cat_norm = CATEGORIES.normalize(target_category)
-        tgt_mask = (df.category.apply(CATEGORIES.normalize) == tgt_cat_norm) & (df.id.astype(str) != str(product_id))
-        if RETRIEVAL.OUTFIT_MATCH_FILTER_CATEGORY:
-            sub_df = df[tgt_mask].reset_index()
-        else:
-            sub_df = df.reset_index()
-        if len(sub_df) == 0:
+        limit = max(0, min(int(top_k), RETRIEVAL.DEFAULT_MAX_K))
+        if limit == 0:
             return []
-        sub_indices_global = sub_df['index'].tolist()
+
+        def clean(value):
+            value = str(value).strip().lower()
+            return '' if value in ('', 'nan', 'none', 'null', 'unknown', 'n/a') else value
+
+        def audience(item):
+            # Kids can be labelled "unisex" or even "women" in the source CSV.
+            # Read explicit age words from the product name, never from images.
+            gender = clean(item.get('gender', ''))
+            name = clean(item.get('product_name', ''))
+            child = gender in ('boys', 'boy', 'girls', 'girl', 'kids', 'kid', 'children', 'child')
+            child = child or bool(re.search(r'\b(?:kids?|children|child|boys?|girls?|bab(?:y|ies)|infants?|toddlers?)\b', name))
+            if child:
+                age = 'child'
+                if gender in ('boys', 'boy') or re.search(r'\bboys?\b', name):
+                    sex = 'male'
+                elif gender in ('girls', 'girl') or re.search(r'\bgirls?\b', name):
+                    sex = 'female'
+                else:
+                    sex = {'men': 'male', 'man': 'male', 'male': 'male',
+                           'women': 'female', 'woman': 'female', 'female': 'female'}.get(gender, '')
+                return age, sex
+            sex = {'men': 'male', 'man': 'male', 'male': 'male',
+                   'women': 'female', 'woman': 'female', 'female': 'female'}.get(gender, '')
+            if not gender:
+                if re.search(r'\b(?:men|man|male)\b', name):
+                    sex = 'male'
+                elif re.search(r'\b(?:women|woman|female)\b', name):
+                    sex = 'female'
+            age = 'adult' if sex or re.search(r'\b(?:men|women|adults?)\b', name) else ''
+            return age, sex
+
+        src_age, src_sex = audience(src)
+        src_cat = CATEGORIES.normalize(src.get('category', 'other'))
+        src_color = clean(src.get('color', ''))
+        src_material = clean(src.get('material', ''))
+        src_style = clean(src.get('style', ''))
+        tgt_cat_norm = CATEGORIES.normalize(target_category)
+        sub_indices_global = []
+        for pos, (_, candidate) in enumerate(df.iterrows()):
+            if str(candidate.id) == str(src.id):
+                continue
+            if RETRIEVAL.OUTFIT_MATCH_FILTER_CATEGORY and CATEGORIES.normalize(candidate.get('category', 'other')) != tgt_cat_norm:
+                continue
+            age, sex = audience(candidate)
+            if src_age == 'adult' and age == 'child':
+                continue
+            if src_age == 'child' and age != 'child':
+                continue
+            if src_sex and sex and src_sex != sex:
+                continue
+            sub_indices_global.append(pos)
+        if not sub_indices_global:
+            return []
+
+        # Keep the existing text representation and saved SBERT embeddings.
         qtext = f'{src_color} {src_material} {src_style} clothing for {src_cat} and {tgt_cat_norm}'
         if 'sbert' not in self._txt_embedders_cache:
             self._txt_embedders_cache['sbert'] = get_text_embedder('sbert')
-        emb = self._txt_embedders_cache['sbert']
-        qvec = emb.embed(qtext)
+        qvec = self._txt_embedders_cache['sbert'].embed(qtext)
         corpus_all = self.get_embedding('sbert')
         sub_corpus = np.asarray([corpus_all[i] for i in sub_indices_global], dtype=np.float32)
-        k = min(max(1, top_k), len(sub_corpus))
-        nn = NearestNeighbors(n_neighbors=k, metric=RETRIEVAL.METRIC, algorithm=RETRIEVAL.ALGORITHM, n_jobs=1).fit(sub_corpus)
-        dists, sub_idxs = nn.kneighbors(np.atleast_2d(qvec), n_neighbors=k)
-        dists = dists[0]
-        sub_idxs = sub_idxs[0]
-        results: List[Dict[str, Any]] = []
-        for d, si in zip(dists, sub_idxs):
-            global_idx = sub_indices_global[si]
+        # Rank all eligible items so style priority and duplicate removal can
+        # fill Top-K without admitting an incompatible age/gender group.
+        nn = NearestNeighbors(n_neighbors=len(sub_corpus), metric=RETRIEVAL.METRIC, algorithm=RETRIEVAL.ALGORITHM, n_jobs=1).fit(sub_corpus)
+        dists, sub_idxs = nn.kneighbors(np.atleast_2d(qvec), n_neighbors=len(sub_corpus))
+        scored = []
+        for d, si in zip(dists[0], sub_idxs[0]):
+            global_idx = sub_indices_global[int(si)]
             sim = 1.0 - float(d)
-            row = self._build_result_row(int(global_idx), sim)
+            row = self._build_result_row(global_idx, sim)
+            tgt_color = clean(row.get('color', ''))
+            tgt_material = clean(row.get('material', ''))
+            tgt_style = clean(row.get('style', ''))
+            style_match = bool(src_style) and src_style == tgt_style
             reasons = []
-            tgt_color = row.get('color', '')
-            tgt_material = row.get('material', '')
-            tgt_style = row.get('style', '')
-            if src_color and tgt_color and (src_color.lower() == tgt_color.lower()):
-                reasons.append(f'Cùng màu {src_color}')
-            if src_material and tgt_material and (src_material.lower() == tgt_material.lower()):
-                reasons.append(f'Cùng chất liệu {src_material}')
-            if src_style and tgt_style and (src_style.lower() == tgt_style.lower()):
+            if style_match:
                 reasons.append(f'Phong cách {src_style} tương đồng')
+            if src_color and src_color == tgt_color:
+                reasons.append(f'Cùng màu {src_color}')
+            if src_material and src_material == tgt_material:
+                reasons.append(f'Cùng nhãn chất liệu {src_material} trong dữ liệu')
+            if src_style and not style_match:
+                reasons.append(f'Gợi ý bổ sung: chưa khớp phong cách {src_style}')
             if not reasons:
-                reasons.append('Tương đồng về phong cách thời trang tổng thể')
+                reasons.append('Gợi ý theo điểm tương đồng văn bản')
             row['explanation'] = reasons
-            results.append(row)
-        return sorted(results, key=lambda r: r['similarity'], reverse=True)
+            scored.append((style_match, sim, row))
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return self._unique_image_results((item[2] for item in scored), limit)
 
 
 def tune_multimodal_alpha(retriever, query_items, alphas=(0.0, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 1.0), top_k=10):

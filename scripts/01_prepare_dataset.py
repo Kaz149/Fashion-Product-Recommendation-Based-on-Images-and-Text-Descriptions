@@ -10,11 +10,6 @@ import _bootstrap_env
 from tqdm import tqdm
 from config import PATHS
 from src.dataset_adaptor import DatasetLoader, MetadataGenerator, sanitize_images, save_metadata, filter_fashion_only
-BANNER = '=' * 70
-STEP_FMT = '\n{BANNER}\n  [STEP {n}/5] {title}\n{BANNER}'
-
-def _banner_step(n: int, title: str) -> None:
-    print(STEP_FMT.format(BANNER=BANNER, n=n, title=title))
 
 def _final_summary(rows: list[dict]) -> None:
     n = len(rows)
@@ -22,15 +17,8 @@ def _final_summary(rows: list[dict]) -> None:
     k = len(cats)
     top5 = cats.most_common(5)
     top_str = ', '.join((f'{c}: {cnt}' for c, cnt in top5))
-    print()
-    print(BANNER)
-    print('  >>> Dataset preparation COMPLETE <<<')
-    print(BANNER)
-    print(f'  Dataset prepared: {n} products, {k} categories')
-    print(f'  Top categories: {top_str}')
-    print(f'  Saved to: {PATHS.DATA_PROCESSED_METADATA}')
-    print(f'  Images dir: {PATHS.DATA_PROCESSED_IMAGES}')
-    print(BANNER)
+    print(f'Đã lưu {n} sản phẩm thuộc {k} nhóm vào {PATHS.DATA_PROCESSED_METADATA}.')
+    print(f'Các nhóm nhiều sản phẩm nhất: {top_str}.')
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description='Prepare fashion dataset: load -> fill metadata -> sanitize images -> save metadata.csv')
@@ -44,63 +32,43 @@ def main() -> int:
     fmt: str = args.dataset_format
     dataset_path = Path(args.dataset_path)
     seed: int = args.seed
-    print()
-    print(BANNER)
-    print('  MULTIMODAL FASHION RECOMMENDATION SYSTEM')
-    print('  STEP 01: PREPARE DATASET')
-    print(BANNER)
-    print(f'  Format       : {fmt}')
-    print(f'  Dataset path : {dataset_path}')
-    print(f'  Seed         : {seed}')
-    print(f'  Output meta  : {PATHS.DATA_PROCESSED_METADATA}')
-    print(f'  Output imgs  : {PATHS.DATA_PROCESSED_IMAGES}')
-    print(BANNER)
-    _banner_step(1, 'Ensure directories exist')
+    print(f'Chuẩn bị dữ liệu: {dataset_path} (định dạng {fmt}, seed={seed}).')
     PATHS.ensure_all()
-    print('  [OK] All directories created/existed.')
-    _banner_step(2, f'Load dataset (format {fmt})')
     loader = DatasetLoader(format=fmt, dataset_path=dataset_path)
-    print('  Loading rows...')
     rows = loader.load_rows()
-    print(f'  [OK] Loaded {len(rows)} rows from format {fmt}.')
+    print(f'Đọc được {len(rows)} dòng.')
     if not rows:
-        print('  [WARN] Empty dataset. Nothing to process. Exit.')
+        print('Không có dữ liệu để xử lý.')
         return 0
-    _banner_step(3, 'Fill metadata defaults + FASHION ONLY FILTER')
     gen = MetadataGenerator(seed=seed)
     new_rows: list[dict] = []
-    for r in tqdm(rows, desc='  Filling metadata', unit='row', ncols=80):
+    for r in tqdm(rows, desc='Bổ sung thuộc tính', unit=' dòng', ncols=80):
         new_rows.append(gen.fill_defaults(r))
     rows = new_rows
     n_before = len(rows)
     rows = filter_fashion_only(rows)
     n_after = len(rows)
     n_dropped = n_before - n_after
-    print(f'  [OK] Metadata generated for {n_before} products.')
-    if n_dropped > 0:
-        print(f'  [FASHION-ONLY FILTER] Dropped {n_dropped} non-fashion products (bottle/ball/other/non-fashion categories). Remaining: {n_after} products.')
-    else:
-        print(f'  [FASHION-ONLY FILTER] OK: All {n_after} products belong to VALID FASHION categories (shirt/trouser/shoes/bag/watch/dress/underwear).')
+    if n_dropped:
+        print(f'Loại {n_dropped} sản phẩm ngoài phạm vi; còn {n_after}.')
     if not rows:
-        print('  [ERROR] 0 products remaining after fashion-only filter. Check your dataset category names.')
+        print('Không còn sản phẩm sau khi lọc. Kiểm tra nhãn loại trong dữ liệu.')
         return 1
-    _banner_step(4, 'Sanitize + copy images (standardize 60x80)')
     raw_pairs: list[tuple] = []
     for r in rows:
         raw_path = r.get('_raw_image_path') or r.get('image_path')
         if raw_path:
             raw_pairs.append((r['id'], Path(raw_path)))
-    print(f'  Processing {len(raw_pairs)} images...')
+    print(f'Chuẩn hóa {len(raw_pairs)} ảnh về 60 × 80 px.')
     success, failed, low_res = sanitize_images(raw_paths_with_ids=raw_pairs, dst_dir=PATHS.DATA_PROCESSED_IMAGES, size=(60, 80), min_size=60, crop_to_fill=True)
     if low_res:
         small = {str(i): f'{w}x{h}' for i, (w, h) in low_res}
-        print(f'  [HD GATE] {len(low_res)} image(s) below 60px on the short edge (e.g. {list(small.values())[0]}).')
-        print('             Standardized to 60x80 anyway via cover fit; expect softness on small sources.')
-        print(f'             IDs: {", ".join(list(small)[:10])}{" ..." if len(small) > 10 else ""}')
+        print(f'{len(low_res)} ảnh nguồn có cạnh ngắn dưới 60 px; các ảnh này có thể bị mờ.')
+        print('Ví dụ: ' + ', '.join(f'{i} ({size})' for i, size in list(small.items())[:5]))
     id_to_new_path = {item_id: new_path for item_id, new_path in success}
     failed_set = set(failed)
     keep_rows: list[dict] = []
-    for r in tqdm(rows, desc='  Updating image paths', unit='row', ncols=80):
+    for r in tqdm(rows, desc='Cập nhật đường dẫn ảnh', unit=' dòng', ncols=80):
         rid = r['id']
         if rid in failed_set:
             continue
@@ -111,15 +79,13 @@ def main() -> int:
                 r.pop(k, None)
         keep_rows.append(r)
     rows = keep_rows
-    print(f'  [OK] Images processed: success={len(success)}, failed={len(failed)}')
+    print(f'Ảnh đọc được: {len(success)}; ảnh lỗi: {len(failed)}.')
     if failed:
-        print(f'  [WARN] Failed image IDs (first 10): {list(failed)[:10]}')
+        print(f'ID ảnh lỗi (tối đa 10): {list(failed)[:10]}')
     if not rows:
-        print('  [ERROR] 0 valid products after image sanitization. Exit.')
+        print('Không còn sản phẩm có ảnh hợp lệ.')
         return 1
-    _banner_step(5, f'Save metadata.csv -> {PATHS.DATA_PROCESSED_METADATA.name}')
     save_metadata(rows, PATHS.DATA_PROCESSED_METADATA)
-    print(f'  [OK] Saved {len(rows)} rows to {PATHS.DATA_PROCESSED_METADATA}')
     _final_summary(rows)
     return 0
 if __name__ == '__main__':

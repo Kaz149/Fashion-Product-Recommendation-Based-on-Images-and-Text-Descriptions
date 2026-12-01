@@ -70,7 +70,10 @@ def admin_sidebar_components() -> None:
     with cols[0]:
         btn_rebuild = st.button('🔄 Rebuild', key='admin_rebuild', use_container_width=True)
     with cols[1]:
-        force_flag = st.checkbox('Force', value=False, key='admin_force')
+        force_flag = st.checkbox(
+            'Force', value=False, key='admin_force',
+            help='Khi bấm Rebuild, tính lại vector (bước 03) và điểm đánh giá (bước 06) dù đã có kết quả.',
+        )
     if btn_rebuild:
         cmd = [sys.executable, 'scripts/rebuild_all.py']
         if force_flag:
@@ -80,7 +83,8 @@ def admin_sidebar_components() -> None:
                 try:
                     result = subprocess.run(cmd, cwd=str(PATHS.PROJECT_ROOT), capture_output=True, text=True)
                     if result.returncode == 0:
-                        st.success('Rebuild thành công. Refresh trang để tải dữ liệu mới!')
+                        st.cache_resource.clear()
+                        st.success('Đã rebuild xong. Tải lại trang để tìm kiếm với dữ liệu mới.')
                     else:
                         st.error('Lỗi rebuild. Xem terminal logs.')
                         if result.stderr:

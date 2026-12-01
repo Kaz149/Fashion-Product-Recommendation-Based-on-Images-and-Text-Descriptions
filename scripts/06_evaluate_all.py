@@ -1,37 +1,20 @@
-import argparse, json, os, pickle, sys, warnings
-PROJECT_ROOT_TMP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PROJECT_ROOT_TMP not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT_TMP)
-import _bootstrap_env
+import argparse
+import json
+import pickle
+import sys
+import warnings
 from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+import _bootstrap_env
 import numpy as np
 import pandas as pd
-PROJECT_ROOT = Path(__file__).parent.parent.resolve()
-sys.path.insert(0, str(PROJECT_ROOT))
 from config import PATHS, EVALUATION
 
-def _check_scratch_zeros(retriever) -> bool:
-    try:
-        if PATHS.EMB_MANIFEST.exists():
-            with open(PATHS.EMB_MANIFEST, 'r', encoding='utf-8') as f:
-                manifest = json.load(f)
-            scratch_info = manifest.get('scratch_cnn', {})
-            if isinstance(scratch_info, dict):
-                mean_norm = scratch_info.get('mean_norm', None)
-                if mean_norm is not None and float(mean_norm) < 1e-06:
-                    return True
-        try:
-            emb = retriever.get_embedding('scratch_cnn')
-            mean_norm = float(np.mean(np.linalg.norm(emb, axis=1)))
-            if mean_norm < 1e-06:
-                return True
-        except Exception:
-            pass
-    except Exception:
-        pass
-    return False
 
-def _draw_charts(metrics_df: pd.DataFrame, bar_path: Path, curve_path: Path) -> None:
+def _draw_charts(metrics_df: pd.DataFrame, bar_path: Path, curve_path: Path) -> list[Path]:
+    written = []
     try:
         import matplotlib
         matplotlib.use('Agg')
@@ -39,12 +22,11 @@ def _draw_charts(metrics_df: pd.DataFrame, bar_path: Path, curve_path: Path) -> 
         try:
             import seaborn as sns
             sns.set_style('whitegrid')
-            use_seaborn = True
         except ImportError:
-            use_seaborn = False
+            pass
     except Exception as e:
-        print(f'⚠️  Không thể import matplotlib/biểu đồ sẽ bị bỏ qua: {e}')
-        return
+        print(f'Không thể nạp thư viện vẽ biểu đồ: {e}', file=sys.stderr)
+        return written
     try:
         k_list_sorted = sorted(EVALUATION.K_LIST)
         methods = metrics_df['method'].tolist()
@@ -86,6 +68,7 @@ def _draw_charts(metrics_df: pd.DataFrame, bar_path: Path, curve_path: Path) -> 
         fig1.tight_layout()
         bar_path.parent.mkdir(parents=True, exist_ok=True)
         fig1.savefig(bar_path, dpi=120, bbox_inches='tight')
+        written.append(bar_path)
         plt.close(fig1)
         fig2, ax3 = plt.subplots(figsize=(10, 6))
         colors = ['#4C72B0', '#DD8452', '#55A868', '#C44E52', '#8172B3', '#937860']
@@ -103,35 +86,52 @@ def _draw_charts(metrics_df: pd.DataFrame, bar_path: Path, curve_path: Path) -> 
         ax3.grid(alpha=0.3)
         fig2.tight_layout()
         fig2.savefig(curve_path, dpi=120, bbox_inches='tight')
+        written.append(curve_path)
         plt.close(fig2)
     except Exception as e:
-        print(f'⚠️  Lỗi khi vẽ biểu đồ (bỏ qua): {e}')
+        print(f'Không vẽ được biểu đồ: {e}', file=sys.stderr)
         try:
             plt.close('all')
         except Exception:
             pass
 
+    return written
+
+
+def _print_table(frame: pd.DataFrame) -> None:
+    columns = ['method', 'n_queries', 'n_valid_queries', 'Recall@5', 'Recall@10',
+               'Precision@5', 'Precision@10', f'mAP@{EVALUATION.MAIN_K}', 'F1@5']
+    print(frame[[c for c in columns if c in frame]].to_string(index=False, float_format='{:.4f}'.format))
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description='so sánh 6 mô hình retrieval và xuất báo cáo')
-    parser.add_argument('--top-k-max', type=int, default=max(EVALUATION.K_LIST), help=f'Top-K tối đa để retrieval (mặc định max(K_LIST)={max(EVALUATION.K_LIST)})')
-    parser.add_argument('--outdir', type=str, default=str(PATHS.REPORTS_DIR), help=f'Thư mục xuất báo cáo (mặc định {PATHS.REPORTS_DIR})')
-    parser.add_argument('--skip-existing', action='store_true', help='Bỏ qua nếu metrics.csv đã tồn tại')
+    parser = argparse.ArgumentParser(description='Đánh giá các cấu hình tìm kiếm sản phẩm.')
+    parser.add_argument('--top-k-max', type=int, default=max(EVALUATION.K_LIST),
+                        help='Tùy chọn tương thích. Các mốc K lấy từ EVALUATION.K_LIST.')
+    parser.add_argument('--outdir', default=str(PATHS.REPORTS_DIR), help='Thư mục báo cáo')
+    parser.add_argument('--skip-existing', action='store_true', help='Bỏ qua nếu đã có metrics.csv.')
+    parser.add_argument('--show-saved', action='store_true',
+                        help='Chỉ đọc metrics.csv trong thư mục báo cáo, không chạy mô hình.')
+    parser.add_argument('--verbose', action='store_true',
+                        help='In chi tiết chuẩn hóa truy vấn và bảng chỉ số.')
     args = parser.parse_args()
-    PATHS.ensure_all()
     outdir = Path(args.outdir).resolve()
-    outdir.mkdir(parents=True, exist_ok=True)
     reports_figures_dir = outdir / 'figures'
-    reports_figures_dir.mkdir(parents=True, exist_ok=True)
     metrics_csv_path = outdir / 'metrics.csv'
     metrics_json_path = outdir / 'metrics_dict.json'
     bar_chart_path = reports_figures_dir / 'metrics_bar_chart.png'
     recall_curve_path = reports_figures_dir / 'recall_curve.png'
-    if args.skip_existing and metrics_csv_path.exists():
-        print(f'⚠️  Đã tồn tại {metrics_csv_path} --skip-existing => Bỏ qua')
+    if args.show_saved:
+        if not metrics_csv_path.is_file():
+            parser.exit(1, f'Không tìm thấy bảng kết quả: {metrics_csv_path}\n')
+        print(f'Kết quả đã lưu: {metrics_csv_path} (không chạy lại mô hình)')
+        _print_table(pd.read_csv(metrics_csv_path))
         return
-    print('=' * 70)
-    print('Bước 1/6: Tải ground_truth.pkl')
-    print('=' * 70)
+    if args.skip_existing and metrics_csv_path.exists():
+        print(f'Bỏ qua đánh giá vì đã có {metrics_csv_path}')
+        return
+    PATHS.ensure_all()
+    reports_figures_dir.mkdir(parents=True, exist_ok=True)
     if not PATHS.DATA_PROCESSED_GROUND_TRUTH.exists():
         raise FileNotFoundError(f'Không tìm thấy ground_truth.pkl tại {PATHS.DATA_PROCESSED_GROUND_TRUTH}. Chạy scripts/05_build_ground_truth.py trước!')
     with open(PATHS.DATA_PROCESSED_GROUND_TRUTH, 'rb') as f:
@@ -139,99 +139,63 @@ def main() -> None:
     query_ids = gt['query_ids']
     rel_per_q = {str(k): [str(x) for x in v] for k, v in gt['relevant_per_query'].items()}
     gt_strategy = gt.get('strategy', 'unknown')
-    print(f'✓ Đã tải ground truth: strategy={gt_strategy}')
-    print(f'✓ Số query: {len(query_ids)}')
-    print()
-    print('=' * 70)
-    print('Bước 2/6: Khởi tạo Retriever')
-    print('=' * 70)
     from src.retrieval import Retriever
     from src import metrics as metrics_module
+
+    methods = [
+        ('CLIP Multimodal (alpha=0.5)', {'mode': 'multimodal', 'alpha': 0.5}),
+        ('CLIP Multimodal (alpha=0.7)', {'mode': 'multimodal', 'alpha': 0.7}),
+        ('CLIP Image', {'mode': 'image', 'model': 'clip'}),
+        ('ResNet50 ', {'mode': 'image', 'model': 'resnet'}),
+        ('EfficientNet-B0', {'mode': 'image', 'model': 'effnet'}),
+        ('TF-IDF', {'mode': 'text', 'model': 'tfidf'}),
+        ('Sentence-BERT', {'mode': 'text', 'model': 'sbert'}),
+    ]
+    valid = sum(bool(rel_per_q.get(str(qid))) for qid in query_ids)
+    print(f'Đánh giá {len(methods)} cấu hình. {valid}/{len(query_ids)} truy vấn có sản phẩm phù hợp.')
+    print(f'Nhãn đối chiếu: {gt_strategy}.', flush=True)
+    if args.top_k_max != max(EVALUATION.K_LIST):
+        print(f'Các mốc K thực tế lấy từ cấu hình: {EVALUATION.K_LIST}.', file=sys.stderr)
     retriever = Retriever(lazy=False, verbose=True)
-    print('✓ Retriever đã khởi tạo và nạp metadata/index mapping')
-    print()
-    print('=' * 70)
-    print('Bước 3/6: Kiểm tra Scratch CNN embedding')
-    print('=' * 70)
-    if _check_scratch_zeros(retriever):
-        print('⚠️  WARNING: Scratch CNN chưa train -> embedding toàn 0 -> chỉ số gần như random. OK để test pipeline.')
-    else:
-        print('✓ Scratch CNN embedding OK (có norm trung bình > 0)')
-    print()
-    print('=' * 70)
-    print('Bước 4/6: Định nghĩa 6 mô hình so sánh')
-    print('=' * 70)
-    methods = [('CLIP Multimodal (alpha=0.5)', {'mode': 'multimodal', 'alpha': 0.5}), ('CLIP Multimodal (alpha=0.7)', {'mode': 'multimodal', 'alpha': 0.7}), ('CLIP Image', {'mode': 'image', 'model': 'clip'}), ('ResNet50 ', {'mode': 'image', 'model': 'resnet'}), ('EfficientNet-B0', {'mode': 'image', 'model': 'effnet'}), ('TF-IDF', {'mode': 'text', 'model': 'tfidf'}), ('Sentence-BERT', {'mode': 'text', 'model': 'sbert'})]
-    for i, (name, _) in enumerate(methods, 1):
-        print(f'  {i}. {name}')
-    print()
-    print('=' * 70)
-    print('Bước 5/6: so sánh từng mô hình')
-    print('=' * 70)
+    main_k = EVALUATION.MAIN_K
     rows = []
-    for idx, (method_name, mode_cfg) in enumerate(methods, 1):
-        print()
-        print(f'--- [{idx}/{len(methods)}] so sánh: {method_name} ---')
-        try:
-            row = metrics_module.evaluate_method(method_name=method_name, retriever=retriever, query_ids=query_ids, relevant_per_query=rel_per_q, mode_config=mode_cfg, k_list=EVALUATION.K_LIST)
+    with warnings.catch_warnings():
+        if not args.verbose:
+            # Chuẩn hóa từ khóa là thông tin chi tiết; vẫn hiển thị các cảnh báo khác.
+            warnings.filterwarnings('ignore', message='^Query autocorrected:',
+                                    category=UserWarning, module=r'^src\.retrieval$')
+        for idx, (name, cfg) in enumerate(methods, 1):
+            if args.verbose:
+                print(f'Đang chạy {name.strip()}...', flush=True)
+            try:
+                row = metrics_module.evaluate_method(
+                    method_name=name, retriever=retriever, query_ids=query_ids,
+                    relevant_per_query=rel_per_q, mode_config=cfg, k_list=EVALUATION.K_LIST,
+                )
+            except Exception as exc:
+                message = f'{name.strip()}: {exc}. Dừng đánh giá, chưa ghi báo cáo mới.'
+                if args.verbose:
+                    raise RuntimeError(message) from exc
+                parser.exit(1, message + '\n')
             rows.append(row)
-            print(f"  ✓ n_queries={row['n_queries']}, n_valid={row['n_valid_queries']}, Recall@10={row.get('Recall@10', 0):.4f}, mAP@{EVALUATION.MAIN_K}={row.get(f'mAP@{EVALUATION.MAIN_K}', 0):.4f}")
-        except Exception as e:
-            print(f'  ✗ Lỗi khi so sánh {method_name}: {e}')
-            import traceback
-            traceback.print_exc()
-            empty_row = {'method': method_name, 'n_queries': len(query_ids), 'n_valid_queries': 0}
-            for k in EVALUATION.K_LIST:
-                empty_row[f'Recall@{k}'] = 0.0
-                empty_row[f'Precision@{k}'] = 0.0
-                empty_row[f'F1@{k}'] = 0.0
-            empty_row[f'mAP@{EVALUATION.MAIN_K}'] = 0.0
-            rows.append(empty_row)
-    print()
-    print('=' * 70)
-    print('Bước 6/6: Lưu kết quả & vẽ biểu đồ')
-    print('=' * 70)
+            print(f'[{idx}/{len(methods)}] {name.strip()}  '
+                  f'Recall@{main_k}={row[f"Recall@{main_k}"]:.4f}  '
+                  f'mAP@{main_k}={row[f"mAP@{main_k}"]:.4f}', flush=True)
+
     metrics_df = pd.DataFrame(rows)
     float_cols = metrics_df.select_dtypes(include=[np.floating, float]).columns
     metrics_df[float_cols] = metrics_df[float_cols].round(4)
     metrics_df.to_csv(metrics_csv_path, index=False, encoding='utf-8')
-    print(f'✓ Đã lưu metrics CSV -> {metrics_csv_path}')
     metrics_dict = {'gt_strategy': gt_strategy, 'k_list': list(EVALUATION.K_LIST), 'main_k': EVALUATION.MAIN_K, 'n_queries_total': len(query_ids), 'created_at': pd.Timestamp.utcnow().isoformat(), 'rows': metrics_df.to_dict(orient='records')}
     with open(metrics_json_path, 'w', encoding='utf-8') as f:
         json.dump(metrics_dict, f, ensure_ascii=False, indent=2)
-    print(f'✓ Đã lưu metrics JSON -> {metrics_json_path}')
-    _draw_charts(metrics_df, bar_chart_path, recall_curve_path)
-    if bar_chart_path.exists():
-        print(f'✓ Đã lưu biểu đồ cột -> {bar_chart_path}')
-    if recall_curve_path.exists():
-        print(f'✓ Đã lưu đường Recall@K -> {recall_curve_path}')
-    print()
-    print('=' * 70)
-    print('TỔNG KẾT so sánh')
-    print('=' * 70)
-    display_cols = ['method', 'n_valid_queries']
-    for k in [5, 10]:
-        if f'Recall@{k}' in metrics_df.columns:
-            display_cols.append(f'Recall@{k}')
-    for k in [5, 10]:
-        if f'Precision@{k}' in metrics_df.columns:
-            display_cols.append(f'Precision@{k}')
-    if f'mAP@{EVALUATION.MAIN_K}' in metrics_df.columns:
-        display_cols.append(f'mAP@{EVALUATION.MAIN_K}')
-    if 'F1@5' in metrics_df.columns:
-        display_cols.append('F1@5')
-    disp_df = metrics_df[display_cols].copy()
-    try:
-        print(disp_df.to_markdown(index=False, floatfmt='.4f', tablefmt='github'))
-    except Exception:
-        try:
-            from tabulate import tabulate
-            print(tabulate(disp_df, headers='keys', showindex=False, floatfmt='.4f', tablefmt='github'))
-        except Exception:
-            pd.set_option('display.max_columns', None)
-            pd.set_option('display.width', 200)
-            print(disp_df.to_string(index=False))
-    print()
-    print('✓ HOÀN THÀNH: so sánh tất cả mô hình xong!')
+    charts = _draw_charts(metrics_df, bar_chart_path, recall_curve_path)
+    if args.verbose:
+        _print_table(metrics_df)
+    print(f'Báo cáo: {metrics_csv_path} và {metrics_json_path.name}')
+    if charts:
+        print('Biểu đồ: ' + ', '.join(str(p.relative_to(outdir)) for p in charts))
+
+
 if __name__ == '__main__':
     main()

@@ -24,7 +24,8 @@ def filter_fashion_only(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     for r in rows:
         cat_raw = str(r.get('category', '')).strip()
         cat = CATEGORIES.normalize(cat_raw) if cat_raw else ''
-        if cat in valid:
+        # Curated records keep their original article_type even if no group exists.
+        if cat in valid or (cat == 'other' and r.get('metadata_source') == 'styles.csv'):
             r['category'] = cat
             kept.append(r)
     return kept
@@ -96,7 +97,7 @@ class DatasetLoader:
             if not p.is_absolute():
                 p = (base_dir / p).resolve()
             cat_raw = str(r['category']).strip()
-            rows.append({'id': str(r['id']).strip() or '', 'image_path': str(p), 'product_name': str(r['product_name']).strip(), 'description': str(r['description']).strip(), 'color': str(r['color']).strip(), 'material': str(r['material']).strip(), 'style': str(r['style']).strip(), 'category': CATEGORIES.normalize(cat_raw), '_raw_image_path': p})
+            rows.append({**r.to_dict(), 'id': str(r['id']).strip() or '', 'image_path': str(p), 'product_name': str(r['product_name']).strip(), 'description': str(r['description']).strip(), 'color': str(r['color']).strip(), 'material': str(r['material']).strip(), 'style': str(r['style']).strip(), 'category': CATEGORIES.normalize(cat_raw), '_raw_image_path': p})
         for i, row in enumerate(rows, 1):
             if not row['id']:
                 row['id'] = f'prod_{i:06d}'
@@ -162,6 +163,12 @@ class DatasetLoader:
         return 'other'
 
     def _load_format_c(self) -> List[Dict[str, Any]]:
+        # Reuse supplied labels for the default dataset on future Rebuild runs.
+        if self.dataset_path.resolve() == PATHS.DATA_RAW_IMAGES.resolve() and PATHS.DATA_CUSTOM_METADATA.is_file():
+            rows = self._load_format_b()
+            if not rows:
+                raise ValueError('Không đọc được data/custom/metadata.csv; dừng để giữ dữ liệu hiện tại.')
+            return rows
         rows: List[Dict[str, Any]] = []
         if not self.dataset_path.exists():
             return rows
@@ -347,8 +354,6 @@ class MetadataGenerator:
 
     def fill_defaults(self, row: Dict[str, Any]) -> Dict[str, Any]:
         out = dict(row)
-        seed_key = out.get('id') or out.get('_raw_image_path') or str(random.random())
-        rng = self._get_rng(str(seed_key))
         cat_raw = str(out.get('category', '')).strip()
         if cat_raw:
             category = CATEGORIES.normalize(cat_raw)
@@ -356,22 +361,22 @@ class MetadataGenerator:
             category = 'other'
         if category == 'other':
             pass
-        color = str(out.get('color', '')).strip().lower()
-        if color not in CATEGORIES.COLORS:
-            scanned = extract_color_from_image(out.get('image_path') or out.get('_raw_image_path'))
-            color = scanned if scanned else self._pick_color(rng)
-        material = str(out.get('material', '')).strip().lower()
-        if material not in CATEGORIES.MATERIALS:
-            material = self._pick_material(rng, category)
-        style = str(out.get('style', '')).strip().lower()
-        if style not in CATEGORIES.STYLES:
-            style = self._pick_style(rng, category)
+        color = str(out.get('color') or '').strip().lower()
+        if color in ('', 'nan', 'none'):
+            color = 'unknown'
+        material = str(out.get('material') or '').strip().lower()
+        if material in ('', 'nan', 'none'):
+            material = 'unknown'
+        style = str(out.get('style') or '').strip().lower()
+        if style in ('', 'nan', 'none'):
+            style = 'unknown'
         product_name = str(out.get('product_name', '')).strip()
         if not product_name:
-            product_name = self._build_product_name(color, material, style, category, rng)
+            known = [v for v in (color, style, material, category) if v not in ('unknown', 'other')]
+            product_name = ' '.join(known).capitalize() or f"Product {out.get('id', '')}".strip()
         description = str(out.get('description', '')).strip()
-        if not description or ' - ' not in description:
-            description = self._build_description(color, material, style, category, product_name, rng)
+        if not description:
+            description = product_name
         out['category'] = category
         out['color'] = color
         out['material'] = material
@@ -387,7 +392,7 @@ class MetadataGenerator:
         cl = str(row.get('color', '')).strip()
         mt = str(row.get('material', '')).strip()
         st = str(row.get('style', '')).strip()
-        attr = ' '.join((x for x in [cl, mt, st] if x)).strip()
+        attr = ' '.join(x for x in [cl, mt, st] if x.lower() not in ('', 'unknown', 'nan')).strip()
         return f'{pn} [SEP] {ds} [SEP] {attr}'
 
     @staticmethod
