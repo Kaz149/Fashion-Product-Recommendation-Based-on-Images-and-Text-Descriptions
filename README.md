@@ -144,7 +144,6 @@ python scripts/02_extract_all_embeddings.py --type all --skip-existing
 python scripts/03_build_embedding_manifest.py
 python scripts/04_build_ground_truth.py
 python scripts/05_evaluate_all.py
-python scripts/06_error_analysis.py
 ```
 
 Chỉ dựng lại TF-IDF khi metadata đổi từ vựng nhưng không muốn trích xuất lại các embedding còn lại:
@@ -152,6 +151,37 @@ Chỉ dựng lại TF-IDF khi metadata đổi từ vựng nhưng không muốn t
 ```bash
 python scripts/rebuild_tfidf.py
 ```
+
+### Demo với danh mục CSV của nhóm (Windows)
+
+Đặt CSV gốc ở `data/custom/metadata.csv` và ảnh gốc ở `data/raw/images/`. Các đường dẫn ảnh
+trong CSV được tính từ thư mục chứa CSV. Với bộ dữ liệu mẫu, CSV có 772 dòng; bộ lọc
+category của FashionFinder giữ 763 dòng thuộc các nhóm được hỗ trợ và bỏ 9 dòng `other`.
+Format B giữ mô tả, màu và các cột nguồn như `gender` và `article_type` để dùng trong cửa hàng.
+Khi không có CSV mà chỉ có ảnh rời, vẫn dùng format C như trước.
+
+Sau khi đã cài thư viện và tải trọng số ở trên, chạy trong thư mục có `app.py`:
+
+```powershell
+py -3.11 scripts/rebuild_all.py --dataset-format B --garment-mode filename --only-steps "1,2,3"
+py -3.11 -m streamlit run app.py
+```
+
+Ba bước này dựng lại danh mục, vector và manifest cho giao diện tìm kiếm. Không cần chạy
+đánh giá hay phân tích lỗi để dùng demo. Đừng chép vector và báo cáo của lần chạy ở nhánh cũ.
+Nếu bấm **Rebuild** ở giao diện, chương trình chạy các bước 1–6; khi có
+`data/custom/metadata.csv` nó dùng format B. Ô **Force** yêu cầu tính lại vector và điểm
+đánh giá. Để chỉ xem lệnh mà không chạy, dùng `--dry-run`.
+
+Quy trình mặc định giữ các bước đánh giá, nhưng không chạy phân tích lỗi. Script phân tích
+lỗi có sẵn của nhóm vẫn dùng riêng được nếu chọn rõ bước 7. Phần tìm kiếm giữ thứ tự
+ưu tiên bộ lọc, sau đó xét nhãn loại sản phẩm và màu trên truy vấn ngắn. Giao diện
+bỏ các hình trùng pixel, kể cả bản sao của ảnh truy vấn. Phối đồ vẫn có hai chế độ
+màu; trong cùng mức khớp màu, phong cách phù hợp được ưu tiên.
+
+Trên Windows/Python 3.11, nếu cần dựng lại môi trường của Tuyên, dùng tệp phụ thuộc riêng
+`requirements-win311.txt` thay cho `requirements.txt`. Nếu bộ thư viện của bạn đã chạy
+được thì không cần cài lại.
 
 ### 4. Chạy web app
 
