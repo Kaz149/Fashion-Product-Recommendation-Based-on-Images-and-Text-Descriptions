@@ -39,13 +39,13 @@ project-root/
 ├── _bootstrap_env.py           # Nạp .venv / sys.path cho mọi script
 ├── app.py                      # Streamlit storefront (Khám phá / Tủ đồ / Phối đồ / Benchmark)
 ├── config.py                   # PATHS, model config, ngưỡng retrieval/evaluation
-├── requirement.txt             # requirements for this project
+├── requirements.txt            # requirements for this project
 ├── run_all.bat                 # 1-click: venv + pip + tải weights + rebuild pipeline + streamlit
 ```
 
 ## Demo
 
-### 0. Yêu cầu trước khi chạy
+### 1. Yêu cầu trước khi chạy
 
 | Thành phần | Yêu cầu | Ghi chú |
 |---|---|---|
@@ -54,12 +54,12 @@ project-root/
 | RAM | ≥ 8 GB | CLIP + ResNet50 + EfficientNet-B0 nạp cùng lúc |
 | Đĩa | ≥ 3 GB trống | ~1 GB pretrained weights + embedding `.npy` |
 | GPU | không bắt buộc | tự chạy CPU nếu không có CUDA |
-| Internet | **cần ở lần chạy đầu** | để tải pretrained weights (bước 2.5) |
+| Internet | **cần ở lần chạy đầu** | để tải trọng số mô hình ở bước 3 |
 
 Dữ liệu đầu vào: đặt ảnh vào `data/raw/images` (mặc định, format `C` = flat folder).
 Nếu chưa có ảnh, chạy `python scripts/01_prepare_dataset.py` trước để kiểm tra format.
 
-### 1. Cài dependencies
+### 2. Cài dependencies
 
 ```bash
 python -m venv .venv
@@ -91,7 +91,7 @@ Kiểm tra nhanh cài đặt:
 python -c "import torch, sentence_transformers, open_clip, streamlit, cv2; print('deps ok')"
 ```
 
-### 2. Tải pretrained weights (bắt buộc với SBERT / CLIP)
+### 3. Tải pretrained weights (bắt buộc với SBERT / CLIP)
 
 Repo bật sẵn chế độ offline của Hugging Face (`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`
 trong `_bootstrap_env.py`) để pipeline eval không tự gọi mạng. Vì vậy **lần chạy đầu phải tắt
@@ -133,7 +133,7 @@ Sau khi tải xong, các lần chạy sau **không cần Internet** và có th�
 **Không có Internet?** Dùng `tfidf` thay cho `sbert`: TF-IDF đọc `models/tfidf_vectorizer.pkl`
 có sẵn, không cần tải gì. Trong app: sidebar → **Tuỳ chọn mô hình** → **Mô hình văn bản** = `tfidf`.
 
-### 3. Chuẩn bị dữ liệu + embedding + ground truth + đánh giá
+### 4. Chuẩn bị dữ liệu + embedding + ground truth + đánh giá
 
 ```bash
 python scripts/rebuild_all.py --dataset-format C --dataset-path data/raw/images
@@ -155,7 +155,7 @@ Chỉ dựng lại TF-IDF khi metadata đổi từ vựng nhưng không muốn t
 python scripts/rebuild_tfidf.py
 ```
 
-### Demo với danh mục CSV của nhóm (Windows)
+#### Demo với danh mục CSV của nhóm (Windows)
 
 Đặt CSV gốc ở `data/custom/metadata.csv` và ảnh gốc ở `data/raw/images/`. Các đường dẫn ảnh
 trong CSV được tính từ thư mục chứa CSV. Với bộ dữ liệu mẫu, CSV có 772 dòng; bộ lọc
@@ -182,7 +182,7 @@ lỗi có sẵn của nhóm vẫn dùng riêng được nếu chọn rõ bước
 bỏ các hình trùng pixel, kể cả bản sao của ảnh truy vấn. Phối đồ vẫn có hai chế độ
 màu; trong cùng mức khớp màu, phong cách phù hợp được ưu tiên.
 
-### 4. Chạy web app
+### 5. Chạy web app
 
 ```bash
 streamlit run app.py
