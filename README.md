@@ -68,9 +68,12 @@ python -m venv .venv
 # macOS / Linux
 source .venv/bin/activate
 
-pip install --upgrade pip
-pip install -r requirements.txt
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
 ```
+
+Dùng cùng một file trên Windows, macOS và Linux. Với Python 3.11 trên Windows,
+pip chọn các phiên bản dùng cho bản demo. Các môi trường khác dùng khoảng phiên bản chung của nhóm.
 
 `requirements.txt` gồm: `torch`, `torchvision`, `open-clip-torch`, `sentence-transformers`,
 `scikit-learn`, `streamlit`, `pandas`, `numpy`, `Pillow`, `opencv-python-headless`,
@@ -178,10 +181,6 @@ lỗi có sẵn của nhóm vẫn dùng riêng được nếu chọn rõ bước
 ưu tiên bộ lọc, sau đó xét nhãn loại sản phẩm và màu trên truy vấn ngắn. Giao diện
 bỏ các hình trùng pixel, kể cả bản sao của ảnh truy vấn. Phối đồ vẫn có hai chế độ
 màu; trong cùng mức khớp màu, phong cách phù hợp được ưu tiên.
-
-Trên Windows/Python 3.11, nếu cần dựng lại môi trường của Tuyên, dùng tệp phụ thuộc riêng
-`requirements-win311.txt` thay cho `requirements.txt`. Nếu bộ thư viện của bạn đã chạy
-được thì không cần cài lại.
 
 ### 4. Chạy web app
 
