@@ -271,6 +271,8 @@ def _run_pipeline(script: str, extra_args: Sequence[str], spinner_text: str) -> 
         st.error(f'Không chạy được {script}: {exc}')
         return
     if result.returncode == 0:
+        st.cache_resource.clear()
+        st.cache_data.clear()
         st.success(f'`{script}` hoàn tất. Tải lại trang để dùng dữ liệu mới.')
         return
     st.error(f'`{script}` thất bại.')
@@ -285,9 +287,13 @@ def admin_sidebar_components() -> None:
     with cols[0]:
         btn_rebuild = st.button('🔄 Rebuild', key='admin_rebuild', width='stretch')
     with cols[1]:
-        force_flag = st.checkbox('Force', value=False, key='admin_force')
+        force_flag = st.checkbox('Force', value=False, key='admin_force',
+                                 help='Tính lại vector sản phẩm và điểm đánh giá dù đã có kết quả.')
     if btn_rebuild:
-        _run_pipeline('scripts/rebuild_all.py', ['--force'] if force_flag else [], 'Đang rebuild toàn bộ pipeline...')
+        args = ['--dataset-format', 'B', '--garment-mode', 'filename'] if PATHS.DATA_CUSTOM_METADATA.is_file() else []
+        if force_flag:
+            args.append('--force')
+        _run_pipeline('scripts/rebuild_all.py', args, 'Đang rebuild toàn bộ pipeline...')
     if st.button('⚡ Rebuild TF-IDF', key='admin_rebuild_tfidf', width='stretch'):
         _run_pipeline('scripts/rebuild_tfidf.py', [], 'Đang dựng lại TF-IDF vectorizer...')
     st.caption('Rebuild TF-IDF chỉ dựng lại vectorizer + vectors, giữ nguyên các embedding khác.')

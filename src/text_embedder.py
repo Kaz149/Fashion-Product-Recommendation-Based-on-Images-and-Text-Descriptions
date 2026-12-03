@@ -3,7 +3,6 @@ from abc import ABC, abstractmethod
 from typing import List
 import numpy as np
 import joblib
-from tqdm import tqdm
 from sklearn.feature_extraction.text import TfidfVectorizer
 try:
     from sentence_transformers import SentenceTransformer
@@ -43,6 +42,7 @@ class BaseTextEmbedder(ABC):
         all_embeddings: List[np.ndarray] = []
         iterator = range(0, len(texts), batch_size)
         if verbose:
+            from tqdm import tqdm
             iterator = tqdm(iterator, desc='Embedding texts')
         for start_idx in iterator:
             batch_texts = texts[start_idx:start_idx + batch_size]

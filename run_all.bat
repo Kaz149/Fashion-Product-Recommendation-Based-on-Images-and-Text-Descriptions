@@ -44,8 +44,12 @@ echo.
 
 echo [5/6] Running master rebuild pipeline ...
 echo   dataset : data\raw\images
-echo   steps   : prepare - embeddings - manifest - ground-truth - tune-alpha - evaluate - error-analysis
-python scripts\rebuild_all.py --dataset-format C --dataset-path data\raw\images
+echo   steps   : prepare - embeddings - manifest - ground-truth - tune-alpha - evaluate
+if exist "data\custom\metadata.csv" (
+    python scripts\rebuild_all.py --dataset-format B --garment-mode filename
+) else (
+    python scripts\rebuild_all.py --dataset-format C --dataset-path data\raw\images
+)
 if errorlevel 1 echo [WARNING] Rebuild pipeline returned an error - the UI may show stale results.
 echo.
 

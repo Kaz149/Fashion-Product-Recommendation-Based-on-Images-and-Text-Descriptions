@@ -39,13 +39,13 @@ project-root/
 ├── _bootstrap_env.py           # Nạp .venv / sys.path cho mọi script
 ├── app.py                      # Streamlit storefront (Khám phá / Tủ đồ / Phối đồ / Benchmark)
 ├── config.py                   # PATHS, model config, ngưỡng retrieval/evaluation
-├── requirement.txt             # requirements for this project
+├── requirements.txt            # requirements for this project
 ├── run_all.bat                 # 1-click: venv + pip + tải weights + rebuild pipeline + streamlit
 ```
 
 ## Demo
 
-### 0. Yêu cầu trước khi chạy
+### 1. Yêu cầu trước khi chạy
 
 | Thành phần | Yêu cầu | Ghi chú |
 |---|---|---|
@@ -54,12 +54,12 @@ project-root/
 | RAM | ≥ 8 GB | CLIP + ResNet50 + EfficientNet-B0 nạp cùng lúc |
 | Đĩa | ≥ 3 GB trống | ~1 GB pretrained weights + embedding `.npy` |
 | GPU | không bắt buộc | tự chạy CPU nếu không có CUDA |
-| Internet | **cần ở lần chạy đầu** | để tải pretrained weights (bước 2.5) |
+| Internet | **cần ở lần chạy đầu** | để tải trọng số mô hình ở bước 3 |
 
 Dữ liệu đầu vào: đặt ảnh vào `data/raw/images` (mặc định, format `C` = flat folder).
 Nếu chưa có ảnh, chạy `python scripts/01_prepare_dataset.py` trước để kiểm tra format.
 
-### 1. Cài dependencies
+### 2. Cài dependencies
 
 ```bash
 python -m venv .venv
@@ -68,9 +68,12 @@ python -m venv .venv
 # macOS / Linux
 source .venv/bin/activate
 
-pip install --upgrade pip
-pip install -r requirements.txt
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
 ```
+
+Dùng cùng một file trên Windows, macOS và Linux. Với Python 3.11 trên Windows,
+pip chọn các phiên bản dùng cho bản demo. Các môi trường khác dùng khoảng phiên bản chung của nhóm.
 
 `requirements.txt` gồm: `torch`, `torchvision`, `open-clip-torch`, `sentence-transformers`,
 `scikit-learn`, `streamlit`, `pandas`, `numpy`, `Pillow`, `opencv-python-headless`,
@@ -88,7 +91,7 @@ Kiểm tra nhanh cài đặt:
 python -c "import torch, sentence_transformers, open_clip, streamlit, cv2; print('deps ok')"
 ```
 
-### 2. Tải pretrained weights (bắt buộc với SBERT / CLIP)
+### 3. Tải pretrained weights (bắt buộc với SBERT / CLIP)
 
 Repo bật sẵn chế độ offline của Hugging Face (`HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`
 trong `_bootstrap_env.py`) để pipeline eval không tự gọi mạng. Vì vậy **lần chạy đầu phải tắt
@@ -130,7 +133,7 @@ Sau khi tải xong, các lần chạy sau **không cần Internet** và có th�
 **Không có Internet?** Dùng `tfidf` thay cho `sbert`: TF-IDF đọc `models/tfidf_vectorizer.pkl`
 có sẵn, không cần tải gì. Trong app: sidebar → **Tuỳ chọn mô hình** → **Mô hình văn bản** = `tfidf`.
 
-### 3. Chuẩn bị dữ liệu + embedding + ground truth + đánh giá
+### 4. Chuẩn bị dữ liệu + embedding + ground truth + đánh giá
 
 ```bash
 python scripts/rebuild_all.py --dataset-format C --dataset-path data/raw/images
@@ -144,7 +147,6 @@ python scripts/02_extract_all_embeddings.py --type all --skip-existing
 python scripts/03_build_embedding_manifest.py
 python scripts/04_build_ground_truth.py
 python scripts/05_evaluate_all.py
-python scripts/06_error_analysis.py
 ```
 
 Chỉ dựng lại TF-IDF khi metadata đổi từ vựng nhưng không muốn trích xuất lại các embedding còn lại:
@@ -153,7 +155,34 @@ Chỉ dựng lại TF-IDF khi metadata đổi từ vựng nhưng không muốn t
 python scripts/rebuild_tfidf.py
 ```
 
-### 4. Chạy web app
+#### Demo với danh mục CSV của nhóm (Windows)
+
+Đặt CSV gốc ở `data/custom/metadata.csv` và ảnh gốc ở `data/raw/images/`. Các đường dẫn ảnh
+trong CSV được tính từ thư mục chứa CSV. Với bộ dữ liệu mẫu, CSV có 772 dòng; bộ lọc
+category của FashionFinder giữ 763 dòng thuộc các nhóm được hỗ trợ và bỏ 9 dòng `other`.
+Format B giữ mô tả, màu và các cột nguồn như `gender` và `article_type` để dùng trong cửa hàng.
+Khi không có CSV mà chỉ có ảnh rời, vẫn dùng format C như trước.
+
+Sau khi đã cài thư viện và tải trọng số ở trên, chạy trong thư mục có `app.py`:
+
+```powershell
+py -3.11 scripts/rebuild_all.py --dataset-format B --garment-mode filename --only-steps "1,2,3"
+py -3.11 -m streamlit run app.py
+```
+
+Ba bước này dựng lại danh mục, vector và manifest cho giao diện tìm kiếm. Không cần chạy
+đánh giá hay phân tích lỗi để dùng demo. Đừng chép vector và báo cáo của lần chạy ở nhánh cũ.
+Nếu bấm **Rebuild** ở giao diện, chương trình chạy các bước 1–6; khi có
+`data/custom/metadata.csv` nó dùng format B. Ô **Force** yêu cầu tính lại vector và điểm
+đánh giá. Để chỉ xem lệnh mà không chạy, dùng `--dry-run`.
+
+Quy trình mặc định giữ các bước đánh giá, nhưng không chạy phân tích lỗi. Script phân tích
+lỗi có sẵn của nhóm vẫn dùng riêng được nếu chọn rõ bước 7. Phần tìm kiếm giữ thứ tự
+ưu tiên bộ lọc, sau đó xét nhãn loại sản phẩm và màu trên truy vấn ngắn. Giao diện
+bỏ các hình trùng pixel, kể cả bản sao của ảnh truy vấn. Phối đồ vẫn có hai chế độ
+màu; trong cùng mức khớp màu, phong cách phù hợp được ưu tiên.
+
+### 5. Chạy web app
 
 ```bash
 streamlit run app.py

@@ -211,11 +211,10 @@ class DatasetLoader:
                 csv_path = Path(cand)
                 break
         if csv_path is None:
-            return rows
-        try:
-            df = pd.read_csv(csv_path, dtype=str).fillna('')
-        except Exception:
-            return rows
+            raise FileNotFoundError(f'Không thấy metadata.csv cho format B: {csv_candidates}')
+        df = pd.read_csv(csv_path, dtype=str).fillna('')
+        if 'image_path' not in df:
+            raise ValueError(f'{csv_path}: thiếu cột image_path')
         for col in REQUIRED_COLUMNS:
             if col not in df.columns:
                 df[col] = ''
@@ -228,7 +227,12 @@ class DatasetLoader:
             if not p.is_absolute():
                 p = (base_dir / p).resolve()
             cat_raw = str(r['category']).strip()
-            rows.append({'id': str(r['id']).strip() or '', 'image_path': str(p), 'product_name': str(r['product_name']).strip(), 'description': str(r['description']).strip(), 'color': str(r['color']).strip(), 'material': str(r['material']).strip(), 'style': str(r['style']).strip(), 'category': CATEGORIES.normalize(cat_raw), 'garment_type': str(r.get('garment_type', '')).strip(), '_raw_image_path': p})
+            row = {key: str(value).strip() for key, value in r.items()}
+            row.update(image_path=str(p), category=CATEGORIES.normalize(cat_raw),
+                       _raw_image_path=p, _from_csv=True)
+            rows.append(row)
+        if not rows:
+            raise ValueError(f'{csv_path}: không có sản phẩm nào có đường dẫn ảnh')
         for i, row in enumerate(rows, 1):
             if not row['id']:
                 row['id'] = f'prod_{i:06d}'
@@ -331,6 +335,13 @@ class DatasetLoader:
             if not row['garment_type']:
                 fname = Path(row.get('image_path') or row.get('_raw_image_path') or '').name
                 garment = self._filename_garment_map.get(fname) or match_garment(fname) or ''
+                if not garment and row.get('_from_csv'):
+                    article = str(row.get('article_type') or '').lower()
+                    for label in (row.get('product_name'), article, article.removesuffix('s')):
+                        candidate = match_garment(label or '')
+                        if candidate in CATEGORIES.garments_for(row['category']):
+                            garment = candidate
+                            break
                 if garment:
                     row['garment_type'] = garment
         # Pass 2: CLIP zero-shot for anything still untagged.
@@ -525,26 +536,30 @@ class MetadataGenerator:
             category = CATEGORIES.normalize(cat_raw)
         else:
             category = 'other'
-        if category == 'other':
-            pass
+        from_csv = bool(out.get('_from_csv'))
         color = str(out.get('color', '')).strip().lower()
-        if color not in CATEGORIES.COLORS:
-            scanned = extract_color_from_image(out.get('image_path') or out.get('_raw_image_path'))
-            color = scanned if scanned else self._pick_color(rng)
         material = str(out.get('material', '')).strip().lower()
-        if material not in CATEGORIES.MATERIALS:
-            material = self._pick_material(rng, category)
         style = str(out.get('style', '')).strip().lower()
-        if style not in CATEGORIES.STYLES:
-            style = self._pick_style(rng, category)
+        if from_csv:
+            color, material, style = (value or 'unknown' for value in (color, material, style))
+        else:
+            if color not in CATEGORIES.COLORS:
+                scanned = extract_color_from_image(out.get('image_path') or out.get('_raw_image_path'))
+                color = scanned if scanned else self._pick_color(rng)
+            if material not in CATEGORIES.MATERIALS:
+                material = self._pick_material(rng, category)
+            if style not in CATEGORIES.STYLES:
+                style = self._pick_style(rng, category)
         garment = CATEGORIES.normalize_garment(out.get('garment_type', ''), category)
         if not garment or garment == 'other':
             garment = category
         product_name = str(out.get('product_name', '')).strip()
         if not product_name:
-            product_name = self._build_product_name(color, material, style, category, rng, garment)
+            product_name = str(out.get('id') or garment) if from_csv else self._build_product_name(color, material, style, category, rng, garment)
         description = str(out.get('description', '')).strip()
-        if not description or ' - ' not in description:
+        if from_csv:
+            description = description or product_name
+        elif not description or ' - ' not in description:
             description = self._build_description(color, material, style, category, product_name, rng, garment)
         out['category'] = category
         out['garment_type'] = garment
@@ -563,7 +578,7 @@ class MetadataGenerator:
         mt = str(row.get('material', '')).strip()
         st = str(row.get('style', '')).strip()
         gt = str(row.get('garment_type', '')).strip().replace('_', ' ')
-        attr = ' '.join((x for x in [cl, mt, st, gt] if x)).strip()
+        attr = ' '.join(x for x in (cl, mt, st, gt) if x and x.lower() != 'unknown')
         vi_label = CATEGORIES.garment_label(row.get('garment_type', '')) if row.get('garment_type') else ''
         return f'{pn} [SEP] {ds} [SEP] {attr} [SEP] {vi_label}'.strip()
 
@@ -574,6 +589,13 @@ class MetadataGenerator:
     @staticmethod
     def build_corpus_list(rows: List[Dict[str, Any]]) -> List[str]:
         return [MetadataGenerator.build_corpus_text(r) for r in rows]
+
+def write_catalog_jpeg(image, target, output):
+    """Use exactly the same crop and encoding for catalog photos and uploaded originals."""
+    image = ImageOps.exif_transpose(image).convert('RGB')
+    ImageOps.fit(image, target, Image.LANCZOS, centering=(0.5, 0.5)).save(
+        output, format='JPEG', quality=90, optimize=True)
+
 
 def sanitize_images(
     raw_paths_with_ids: List[Tuple[Any, Path]],
@@ -598,16 +620,10 @@ def sanitize_images(
                 failed.append(item_id)
                 continue
             with Image.open(p) as img:
-                img = ImageOps.exif_transpose(img)
-                img = img.convert('RGB')
-                img.load()
-                w, h = img.size
-                short = min(w, h)
-                if min_size and short < min_size:
+                if min_size and min(img.size) < min_size:
                     low_res.append((item_id, img.size))
-                img = ImageOps.fit(img, target, Image.LANCZOS, centering=(0.5, 0.5))
                 dst_path = dst_dir / f'{item_id}.jpg'
-                img.save(dst_path, format='JPEG', quality=90, optimize=True)
+                write_catalog_jpeg(img, target, dst_path)
                 if dst_path.stat().st_size == 0:
                     failed.append(item_id)
                     continue

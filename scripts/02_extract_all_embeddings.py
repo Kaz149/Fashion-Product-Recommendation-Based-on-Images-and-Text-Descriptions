@@ -103,14 +103,15 @@ def main() -> None:
             print()
             print(banner)
             skip_reason = None
-            if args.skip_existing and path.exists() and (not stale):
+            vocab_ready = cls_name != 'tfidf' or PATHS.TFIDF_VECTORIZER.is_file()
+            if args.skip_existing and path.exists() and not stale and vocab_ready:
                 skip_reason = 'file exists + not stale'
             if skip_reason:
                 print(f'  SKIP ({skip_reason})')
                 result_entries.append({'group': 'text', 'name': name, 'path': path, 'status': 'skipped', 'reason': skip_reason})
                 continue
             if cls_name == 'tfidf':
-                if PATHS.TFIDF_VECTORIZER.exists():
+                if args.skip_existing and not stale and PATHS.TFIDF_VECTORIZER.is_file():
                     print(f'  Loading fitted TF-IDF vectorizer from {PATHS.TFIDF_VECTORIZER.name}')
                     tfidf = TFIDFEmbedder.load_fitted()
                 else:

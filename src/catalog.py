@@ -122,10 +122,10 @@ class Catalog:
 
         if mode == 'text' or (mode == 'hybrid' and has_text and not has_image):
             effective_mode, effective_model = 'text', model_text
-            raw = self.retriever.search_by_text(query, model=model_text, top_k=top_k, filters=filters)
+            raw = self.retriever.search_by_text(query, model=model_text, top_k=top_k, filters=filters, unique_images=True, exclude=exclude)
         elif mode == 'image' or (mode == 'hybrid' and has_image and not has_text):
             effective_mode, effective_model = 'image', model_image
-            raw = self.retriever.search_by_image(image_path, model=model_image, top_k=top_k, filters=filters)
+            raw = self.retriever.search_by_image(image_path, model=model_image, top_k=top_k, filters=filters, unique_images=True, exclude=exclude)
         else:
             effective_mode, effective_model = 'hybrid', None
             # Late fusion scores the best text encoder and the best image encoder
@@ -139,6 +139,8 @@ class Catalog:
                     alpha=alpha,
                     text_model=model_text,
                     image_model=model_image,
+                    unique_images=True,
+                    exclude=exclude,
                     top_k=top_k,
                     filters=filters,
                     attribute_boost=True,
@@ -177,9 +179,10 @@ class Catalog:
         product = self.get(product_id)
         if product is None:
             return []
-        pool = max(int(top_k) * 6, int(top_k) + 5)
+        filters = {'category': [product['category']]} if same_category else None
         try:
-            raw = self.retriever.search_by_image(product['image_path'], model=model, top_k=pool)
+            raw = self.retriever.search_by_image(product['image_path'], model=model, top_k=top_k,
+                                                 filters=filters, unique_images=True, exclude=[product_id])
         except Exception:
             return []
         out: List[Dict[str, Any]] = []
